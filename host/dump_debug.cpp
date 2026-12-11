@@ -388,6 +388,25 @@ void clear_all(PCIe::BAR &bar) {
   printf("All 3 sniffers cleared (timestamp reset).\n");
 }
 
+// Quiet versions for measurement loops
+void start_all_quiet(PCIe::BAR &bar) {
+  pcie_start(bar);
+  axi_start(bar, AXI_SLV_BASE);
+  axi_start(bar, AXI_MST_BASE);
+}
+
+void stop_all_quiet(PCIe::BAR &bar) {
+  pcie_stop(bar);
+  axi_stop(bar, AXI_SLV_BASE);
+  axi_stop(bar, AXI_MST_BASE);
+}
+
+void clear_all_quiet(PCIe::BAR &bar) {
+  pcie_clear(bar);
+  axi_clear(bar, AXI_SLV_BASE);
+  axi_clear(bar, AXI_MST_BASE);
+}
+
 void dump_all_status(PCIe::BAR &bar) {
   pcie_dump_status(bar);
   printf("\n");
@@ -399,6 +418,174 @@ void dump_all_status(PCIe::BAR &bar) {
 //=============================================================================
 // Test Functions
 //=============================================================================
+//=============================================================================
+// Latency Measurement
+//=============================================================================
+void measure_latency(PCIe::BAR &bar) {
+  printf("=== Latency Measurement ===\n\n");
+
+  const int NUM_SAMPLES = 10;
+
+  // Measure BAR read latency (MRd -> CplD)
+  printf("1. BAR Read Latency (Host -> FPGA -> Host):\n");
+  printf("   Measures MRd to CplD turnaround in FPGA\n\n");
+
+  uint32_t read_latencies[NUM_SAMPLES];
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    clear_all_quiet(bar);
+    start_all_quiet(bar);
+    bar.read64(0x1000);  // Read from RAM
+    stop_all_quiet(bar);
+
+    // Find MRd and CplD in trace
+    uint32_t mrd_time = 0, cpld_time = 0;
+    uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
+    for (int j = 0; j < (int)entry_count && j < PCIE_DEPTH; j++) {
+      uint64_t base = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
+      uint64_t qw1 = bar.read64(base + 8);
+      uint64_t qw6 = bar.read64(base + 48);
+
+      uint32_t dw0 = (qw1 >> 32) & 0xFFFFFFFF;
+      int fmt = (dw0 >> 29) & 7;
+      int type = (dw0 >> 24) & 0x1F;
+      int dir = qw6 & 1;
+      uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
+      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
+
+      if (type == 0x00 && (fmt == 0 || fmt == 1) && dir == 0) {
+        mrd_time = time_ns;  // MRd (RX)
+      } else if (type == 0x0A && dir == 1) {
+        cpld_time = time_ns;  // CplD (TX)
+      }
+    }
+    read_latencies[i] = (cpld_time > mrd_time) ? (cpld_time - mrd_time) : 0;
+  }
+
+  uint32_t min_rd = read_latencies[0], max_rd = read_latencies[0], sum_rd = 0;
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    if (read_latencies[i] < min_rd) min_rd = read_latencies[i];
+    if (read_latencies[i] > max_rd) max_rd = read_latencies[i];
+    sum_rd += read_latencies[i];
+  }
+  printf("   Samples: ");
+  for (int i = 0; i < NUM_SAMPLES; i++) printf("%uns ", read_latencies[i]);
+  printf("\n");
+  printf("   Min: %uns, Max: %uns, Avg: %uns\n\n", min_rd, max_rd, sum_rd / NUM_SAMPLES);
+
+  // Measure BAR write latency (MWr -> AXI B response)
+  printf("2. BAR Write Latency (MWr -> AXI completion):\n");
+  printf("   Measures PCIe MWr to AXI B channel response\n\n");
+
+  uint32_t write_latencies[NUM_SAMPLES];
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    clear_all_quiet(bar);
+    start_all_quiet(bar);
+    bar.write64(0x1000, 0xDEADBEEF);
+    stop_all_quiet(bar);
+
+    // Find MWr in PCIe trace
+    uint32_t mwr_time = 0;
+    uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
+    for (int j = 0; j < (int)entry_count && j < PCIE_DEPTH; j++) {
+      uint64_t base = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
+      uint64_t qw0 = bar.read64(base);
+      uint64_t qw1 = bar.read64(base + 8);
+      uint64_t qw6 = bar.read64(base + 48);
+
+      uint32_t dw0 = (qw1 >> 32) & 0xFFFFFFFF;
+      uint32_t dw1 = qw0 & 0xFFFFFFFF;
+      int fmt = (dw0 >> 29) & 7;
+      int type = (dw0 >> 24) & 0x1F;
+      uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
+      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
+
+      // MWr to RAM address (0x1000)
+      if (type == 0x00 && (fmt == 2 || fmt == 3) && (dw1 & 0xFFF) == 0x000) {
+        mwr_time = time_ns;
+        break;
+      }
+    }
+
+    // Find B response in AXI trace
+    uint32_t b_time = 0;
+    uint64_t axi_count = bar.read64(AXI_SLV_BASE + 0x010);
+    for (int j = 0; j < (int)axi_count && j < AXI_SLV_DEPTH; j++) {
+      uint64_t base = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
+      uint64_t qw2 = bar.read64(base + 16);
+      uint64_t qw3 = bar.read64(base + 24);
+
+      int phase = (qw3 >> 10) & 3;
+      int ch = (qw3 >> 9) & 1;
+      uint32_t cycles = qw2 & 0xFFFFFFFF;
+      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
+
+      // B channel (write response)
+      if (ch == 0 && phase == 2 && time_ns > mwr_time) {
+        b_time = time_ns;
+        break;
+      }
+    }
+    write_latencies[i] = (b_time > mwr_time) ? (b_time - mwr_time) : 0;
+  }
+
+  uint32_t min_wr = write_latencies[0], max_wr = write_latencies[0], sum_wr = 0;
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    if (write_latencies[i] < min_wr) min_wr = write_latencies[i];
+    if (write_latencies[i] > max_wr) max_wr = write_latencies[i];
+    sum_wr += write_latencies[i];
+  }
+  printf("   Samples: ");
+  for (int i = 0; i < NUM_SAMPLES; i++) printf("%uns ", write_latencies[i]);
+  printf("\n");
+  printf("   Min: %uns, Max: %uns, Avg: %uns\n\n", min_wr, max_wr, sum_wr / NUM_SAMPLES);
+
+  // Measure AXI read latency (AR -> R)
+  printf("3. AXI Read Latency (AR -> R data):\n");
+  printf("   Internal AXI bus latency for RAM read\n\n");
+
+  uint32_t axi_rd_latencies[NUM_SAMPLES];
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    clear_all_quiet(bar);
+    start_all_quiet(bar);
+    bar.read64(0x1000);
+    stop_all_quiet(bar);
+
+    uint32_t ar_time = 0, r_time = 0;
+    uint64_t axi_count = bar.read64(AXI_SLV_BASE + 0x010);
+    for (int j = 0; j < (int)axi_count && j < AXI_SLV_DEPTH; j++) {
+      uint64_t base = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
+      uint64_t qw2 = bar.read64(base + 16);
+      uint64_t qw3 = bar.read64(base + 24);
+
+      int phase = (qw3 >> 10) & 3;
+      int ch = (qw3 >> 9) & 1;
+      uint32_t cycles = qw2 & 0xFFFFFFFF;
+      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
+
+      if (ch == 1 && phase == 0) ar_time = time_ns;  // AR
+      if (ch == 1 && phase == 2) r_time = time_ns;   // R data
+    }
+    axi_rd_latencies[i] = (r_time > ar_time) ? (r_time - ar_time) : 0;
+  }
+
+  uint32_t min_axi = axi_rd_latencies[0], max_axi = axi_rd_latencies[0], sum_axi = 0;
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    if (axi_rd_latencies[i] < min_axi) min_axi = axi_rd_latencies[i];
+    if (axi_rd_latencies[i] > max_axi) max_axi = axi_rd_latencies[i];
+    sum_axi += axi_rd_latencies[i];
+  }
+  printf("   Samples: ");
+  for (int i = 0; i < NUM_SAMPLES; i++) printf("%uns ", axi_rd_latencies[i]);
+  printf("\n");
+  printf("   Min: %uns, Max: %uns, Avg: %uns\n\n", min_axi, max_axi, sum_axi / NUM_SAMPLES);
+
+  // Summary
+  printf("=== Summary ===\n");
+  printf("  BAR Read (MRd->CplD):  %u ns avg (%u cycles)\n", sum_rd / NUM_SAMPLES, (sum_rd / NUM_SAMPLES) / CLOCK_PERIOD_NS);
+  printf("  BAR Write (MWr->B):    %u ns avg (%u cycles)\n", sum_wr / NUM_SAMPLES, (sum_wr / NUM_SAMPLES) / CLOCK_PERIOD_NS);
+  printf("  AXI Read (AR->R):      %u ns avg (%u cycles)\n", sum_axi / NUM_SAMPLES, (sum_axi / NUM_SAMPLES) / CLOCK_PERIOD_NS);
+}
+
 void test_rw(PCIe::BAR &bar) {
   printf("=== Test: BAR Write + Read ===\n\n");
 
@@ -721,11 +908,11 @@ int main(int argc, char *argv[]) {
   if (strcmp(cmd, "status") == 0) {
     dump_all_status(bar);
   } else if (strcmp(cmd, "start") == 0) {
-    start_all(bar);
+    start_all_quiet(bar);
   } else if (strcmp(cmd, "stop") == 0) {
-    stop_all(bar);
+    stop_all_quiet(bar);
   } else if (strcmp(cmd, "clear") == 0) {
-    clear_all(bar);
+    clear_all_quiet(bar);
   } else if (strcmp(cmd, "trace") == 0) {
     dump_merged_trace(bar, count);
   } else if (strcmp(cmd, "pcie") == 0) {
@@ -742,6 +929,8 @@ int main(int argc, char *argv[]) {
     self_test(bar);
   } else if (strcmp(cmd, "test_rw") == 0) {
     test_rw(bar);
+  } else if (strcmp(cmd, "latency") == 0) {
+    measure_latency(bar);
   } else {
     printf("Unknown command: %s\n", cmd);
     usage(argv[0]);
