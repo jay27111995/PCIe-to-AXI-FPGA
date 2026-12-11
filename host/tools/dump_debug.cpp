@@ -499,33 +499,39 @@ void measure_latency(PCIe::BAR &bar) {
       uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
       uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
-      // MWr to RAM address (0x1000)
-      if (type == 0x00 && (fmt == 2 || fmt == 3) && (dw1 & 0xFFF) == 0x000) {
+      // MWr to RAM address (0x1000) - check address ends in 0x1000
+      if (type == 0x00 && (fmt == 2 || fmt == 3) && (dw1 & 0xFFFF) == 0x1000) {
         mwr_time = time_ns;
         break;
       }
     }
 
-    // Find B response in AXI trace
-    uint32_t b_time = 0;
+    // Find W phase to 0x1000 in AXI trace, then B response
+    uint32_t w_time = 0, b_time = 0;
     uint64_t axi_count = bar.read64(AXI_SLV_BASE + 0x010);
     for (int j = 0; j < (int)axi_count && j < AXI_SLV_DEPTH; j++) {
       uint64_t base = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
+      uint64_t qw0 = bar.read64(base);       // address
       uint64_t qw2 = bar.read64(base + 16);
       uint64_t qw3 = bar.read64(base + 24);
 
       int phase = (qw3 >> 10) & 3;
       int ch = (qw3 >> 9) & 1;
+      uint32_t addr = qw0 & 0xFFFF;
       uint32_t cycles = qw2 & 0xFFFFFFFF;
       uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
-      // B channel (write response)
-      if (ch == 0 && phase == 2 && time_ns > mwr_time) {
+      // W phase to 0x1000
+      if (ch == 0 && phase == 1 && (addr & 0xFFFF) == 0x1000) {
+        w_time = time_ns;
+      }
+      // B channel after W
+      if (ch == 0 && phase == 2 && w_time > 0 && time_ns > w_time) {
         b_time = time_ns;
         break;
       }
     }
-    write_latencies[i] = (b_time > mwr_time) ? (b_time - mwr_time) : 0;
+    write_latencies[i] = (b_time > w_time) ? (b_time - w_time) : 0;
   }
 
   uint32_t min_wr = write_latencies[0], max_wr = write_latencies[0], sum_wr = 0;
@@ -554,15 +560,20 @@ void measure_latency(PCIe::BAR &bar) {
     uint64_t axi_count = bar.read64(AXI_SLV_BASE + 0x010);
     for (int j = 0; j < (int)axi_count && j < AXI_SLV_DEPTH; j++) {
       uint64_t base = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
+      uint64_t qw0 = bar.read64(base);       // address
       uint64_t qw2 = bar.read64(base + 16);
       uint64_t qw3 = bar.read64(base + 24);
 
       int phase = (qw3 >> 10) & 3;
       int ch = (qw3 >> 9) & 1;
+      uint32_t addr = qw0 & 0xFFFF;
       uint32_t cycles = qw2 & 0xFFFFFFFF;
       uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
-      if (ch == 1 && phase == 0) ar_time = time_ns;  // AR
+      // AR to 0x1000
+      if (ch == 1 && phase == 0 && (addr & 0xFFFF) == 0x1000) ar_time = time_ns;
+      // R data after AR
+      if (ch == 1 && phase == 2 && ar_time > 0) r_time = time_ns;
       if (ch == 1 && phase == 2) r_time = time_ns;   // R data
     }
     axi_rd_latencies[i] = (r_time > ar_time) ? (r_time - ar_time) : 0;
