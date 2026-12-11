@@ -161,8 +161,8 @@ void pcie_dump_last(PCIe::BAR &bar) {
          tlp_type_name(fmt, type), fmt, type, length);
 }
 
-// Clock period in nanoseconds (R-Tile Gen5 x16 = 250MHz = 4ns)
-#define CLOCK_PERIOD_NS 4
+// Clock period in nanoseconds (R-Tile Gen5 x16 = 500MHz = 2ns)
+#define CLOCK_PERIOD_NS 2
 
 void pcie_dump_trace(PCIe::BAR &bar, int count) {
   uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
