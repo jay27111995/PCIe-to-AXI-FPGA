@@ -181,6 +181,8 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
     uint64_t base = PCIE_TRACE + i * PCIE_ENTRY_SIZE;
     uint64_t qw0 = bar.read64(base);      // hdr[63:0]  - DW2, DW1
     uint64_t qw1 = bar.read64(base + 8);  // hdr[127:64] - DW0, DW3
+    uint64_t qw2 = bar.read64(base + 16); // data[63:0]
+    uint64_t qw3 = bar.read64(base + 24); // data[127:64]
     uint64_t qw6 = bar.read64(base + 48); // timestamp + dir
 
     int dir = qw6 & 1;
@@ -203,6 +205,7 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
     int length = dw0 & 0x3FF;
     if (length == 0)
       length = 1024; // Length 0 means 1024 DW
+    bool has_data = (fmt >= 2); // fmt[1] = data present
 
     char details[256] = "";
 
@@ -241,6 +244,14 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
 
     printf("%4d | %s  | %9u | %-4s | %3d | %s\n", i, dir ? "TX" : "RX", time_ns,
            tlp_type_name(fmt, type), length, details);
+
+    // Show data payload for packets with data (MWr, CplD)
+    if (has_data && (qw2 != 0 || qw3 != 0)) {
+      printf("     |     |           |      |     | data: %016lx", qw2);
+      if (length > 2)
+        printf(" %016lx", qw3);
+      printf("\n");
+    }
   }
   printf("\n     Raw header: [DW0 DW1/DW3 DW2 DW1] - use 'dump_debug <dev> "
          "last' for full header\n");
