@@ -2,14 +2,21 @@
 build/
 
 # SOF files (FPGA bitstreams)
+*.sof
 
 # Host binaries
 host/test_bridge
 host/dump_debug
+host/dma_test
+host/bw_test
 
 # Verilator simulation
 tb/obj_dir/
 tb/*.vcd
 tb/obj_dbg/
-tb/obj_dir/
+tb/sim_server
+tb/test_benchmark
+tb/test_regression
+
+# Build logs
 build_*.log

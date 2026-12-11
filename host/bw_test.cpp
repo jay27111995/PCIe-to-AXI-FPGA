@@ -298,8 +298,9 @@ int main(int argc, char *argv[]) {
   }
 
   PCIe::Function pf(device);
-  auto &bar = *pf.BARs[0];
-  bar.map();
+  auto &hwBar = *pf.BARs[0];
+  hwBar.map();
+  PCIe::HwBAR bar(hwBar);
 
   printf("=== PCIe Bandwidth Test ===\n");
   printf("Device: %s\n", device);
