@@ -408,6 +408,7 @@ void test_rw(PCIe::BAR &bar) {
   pcie_dump_status(bar);
   pcie_dump_last(bar);
   pcie_dump_trace(bar, 10);
+  axi_dump_trace(bar, AXI_SLV_BASE, AXI_SLV_DEPTH, AXI_SLV_ENTRY_SIZE, "AXI Slave", 20);
 }
 
 void self_test(PCIe::BAR &bar) {
