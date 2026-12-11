@@ -417,11 +417,11 @@ int main(int argc, char** argv) {
         fail++; 
     }
 
-    // Test 11: Sniffer control write (clear/start/stop)
+    // Test 11: PCIe Sniffer control write (clear/start/stop)
     // New interface: control/status both at 0x2000
     // Write [0]=start, [1]=stop, [2]=clear
     // Read  [0]=running, [1]=full
-    printf("Test 11: Sniffer control write\n");
+    printf("Test 11: PCIe Sniffer control\n");
     send_mwr(0x2000, 0x4);  // Clear
     for (int i = 0; i < 10; i++) tick();
     send_mwr(0x2000, 0x1);  // Start
@@ -444,10 +444,112 @@ int main(int argc, char** argv) {
         printf("  [X] FAIL (no status response)\n");
         fail++;
     }
-    // Stop the sniffer
     send_mwr(0x2000, 0x2);  // Stop
     for (int i = 0; i < 10; i++) tick();
 
+    // Test 12: AXI Slave Sniffer (watches BAR access)
+    printf("Test 12: AXI Slave Sniffer\n");
+    // Clear and start AXI slave sniffer at 0x3000
+    send_mwr(0x3000, 0x4);  // Clear
+    for (int i = 0; i < 10; i++) tick();
+    send_mwr(0x3000, 0x1);  // Start
+    for (int i = 0; i < 10; i++) tick();
+    
+    // Check running
+    send_mrd(0x3000, 0x81);
+    if (wait_cpld_any(0x81, &status_data)) {
+        bool running = status_data & 1;
+        printf("    Status: 0x%lx, running=%d\n", status_data, running);
+        if (!running) {
+            printf("  [X] FAIL (not running after start)\n");
+            fail++;
+            goto test13;
+        }
+    } else {
+        printf("  [X] FAIL (no status response)\n");
+        fail++;
+        goto test13;
+    }
+    
+    // Do a RAM write - this should be captured
+    send_mwr(0x1000, 0xABCD1234);
+    for (int i = 0; i < 10; i++) tick();
+    
+    // Stop and check entry count
+    send_mwr(0x3000, 0x2);  // Stop
+    for (int i = 0; i < 10; i++) tick();
+    
+    send_mrd(0x3010, 0x82);  // Read entry_count
+    if (wait_cpld_any(0x82, &status_data)) {
+        printf("    Entry count: %lu\n", status_data);
+        if (status_data > 0) {
+            printf("  [OK] PASS\n");
+            pass++;
+        } else {
+            printf("  [X] FAIL (no entries captured)\n");
+            fail++;
+        }
+    } else {
+        printf("  [X] FAIL (no entry_count response)\n");
+        fail++;
+    }
+
+test13:
+    // Test 13: AXI Master Sniffer (watches DMA to host)
+    printf("Test 13: AXI Master Sniffer\n");
+    // Clear and start AXI master sniffer at 0x3800
+    send_mwr(0x3800, 0x4);  // Clear
+    for (int i = 0; i < 10; i++) tick();
+    send_mwr(0x3800, 0x1);  // Start
+    for (int i = 0; i < 10; i++) tick();
+    
+    // Check running
+    send_mrd(0x3800, 0x83);
+    if (wait_cpld_any(0x83, &status_data)) {
+        bool running = status_data & 1;
+        printf("    Status: 0x%lx, running=%d\n", status_data, running);
+        if (!running) {
+            printf("  [X] FAIL (not running after start)\n");
+            fail++;
+            goto done;
+        }
+    } else {
+        printf("  [X] FAIL (no status response)\n");
+        fail++;
+        goto done;
+    }
+    
+    // Trigger a DMA C2H (this generates AXI master traffic)
+    // Setup: write pattern to RAM, configure DMA, start
+    send_mwr(0x1000, 0xD0AD0AD0);  // Data to transfer
+    for (int i = 0; i < 5; i++) tick();
+    send_mwr(0x0010, 0x200000);     // host_addr
+    send_mwr(0x0018, 0x1000);       // local_addr (RAM)
+    send_mwr(0x0020, 8);            // length = 8 bytes
+    for (int i = 0; i < 5; i++) tick();
+    send_mwr(0x0000, 0x3);          // Start C2H (dir=1, start=1)
+    for (int i = 0; i < 50; i++) tick();  // Wait for DMA
+    
+    // Stop and check entry count
+    send_mwr(0x3800, 0x2);  // Stop
+    for (int i = 0; i < 10; i++) tick();
+    
+    send_mrd(0x3810, 0x84);  // Read entry_count
+    if (wait_cpld_any(0x84, &status_data)) {
+        printf("    Entry count: %lu\n", status_data);
+        if (status_data > 0) {
+            printf("  [OK] PASS\n");
+            pass++;
+        } else {
+            printf("  [X] FAIL (no DMA entries captured)\n");
+            fail++;
+        }
+    } else {
+        printf("  [X] FAIL (no entry_count response)\n");
+        fail++;
+    }
+
+done:
     printf("\n=== Results: %d passed, %d failed ===\n", pass, fail);
     
     trace->close();
