@@ -282,6 +282,17 @@ void usage(const char *prog) {
 // Main
 //=============================================================================
 int main(int argc, char *argv[]) {
+  printf("=== PCIe Bandwidth Test ===\n\n");
+  printf("WARNING: This tool is currently DISABLED.\n");
+  printf("Rapid BAR accesses cause the PCIe link to hang.\n");
+  printf("This needs RTL investigation (flow control, credit handling).\n\n");
+  printf("Use these tools instead:\n");
+  printf("  ./dump_debug <dev> latency    # Latency measurements\n");
+  printf("  ./dma_test <dev> all          # DMA functional tests\n");
+  printf("  ./dma_test <dev> latency      # DMA latency\n");
+  return 1;
+
+#if 0  // Disabled until RTL fix
   if (argc < 2) {
     usage(argv[0]);
     return 1;
@@ -365,3 +376,4 @@ int main(int argc, char *argv[]) {
   printf("\nDone.\n");
   return 0;
 }
+#endif  // Disabled
