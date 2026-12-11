@@ -20,3 +20,4 @@ tb/test_regression
 
 # Build logs
 build_*.log
+*.o

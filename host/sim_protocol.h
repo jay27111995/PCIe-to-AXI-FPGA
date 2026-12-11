@@ -1,5 +1,6 @@
 // sim_protocol.h - Shared protocol definitions for co-simulation
-// Used by both host tools (pcie-util.cpp) and Verilator testbench (sim_server.cpp)
+// Used by both host tools (pcie-util.cpp) and Verilator testbench
+// (sim_server.cpp)
 
 #ifndef SIM_PROTOCOL_H
 #define SIM_PROTOCOL_H
@@ -11,41 +12,41 @@
 
 // Command types
 enum SimCmd : uint32_t {
-    SIM_CMD_READ64  = 1,   // Read 64 bits from BAR offset
-    SIM_CMD_WRITE64 = 2,   // Write 64 bits to BAR offset
-    SIM_CMD_READ32  = 3,   // Read 32 bits from BAR offset
-    SIM_CMD_WRITE32 = 4,   // Write 32 bits to BAR offset
-    SIM_CMD_RESET   = 5,   // Reset the simulation
-    SIM_CMD_STATUS  = 6,   // Get simulation status
-    SIM_CMD_EXIT    = 7,   // Shutdown simulation server
-    SIM_CMD_DMA_MAP = 8,   // Map DMA memory region (iova, size, returns shmem id)
-    SIM_CMD_DMA_UNMAP = 9, // Unmap DMA memory region
-    SIM_CMD_DMA_READ = 10, // Read from simulated host memory (for verification)
-    SIM_CMD_DMA_WRITE = 11,// Write to simulated host memory (for setup)
+  SIM_CMD_READ64 = 1,    // Read 64 bits from BAR offset
+  SIM_CMD_WRITE64 = 2,   // Write 64 bits to BAR offset
+  SIM_CMD_READ32 = 3,    // Read 32 bits from BAR offset
+  SIM_CMD_WRITE32 = 4,   // Write 32 bits to BAR offset
+  SIM_CMD_RESET = 5,     // Reset the simulation
+  SIM_CMD_STATUS = 6,    // Get simulation status
+  SIM_CMD_EXIT = 7,      // Shutdown simulation server
+  SIM_CMD_DMA_MAP = 8,   // Map DMA memory region (iova, size, returns shmem id)
+  SIM_CMD_DMA_UNMAP = 9, // Unmap DMA memory region
+  SIM_CMD_DMA_READ = 10, // Read from simulated host memory (for verification)
+  SIM_CMD_DMA_WRITE = 11, // Write to simulated host memory (for setup)
 };
 
 // Status codes
 enum SimStatus : uint32_t {
-    SIM_OK          = 0,   // Success
-    SIM_ERR_TIMEOUT = 1,   // TLP completion timeout
-    SIM_ERR_BADCMD  = 2,   // Unknown command
-    SIM_ERR_NOLINK  = 3,   // Link not up
-    SIM_ERR_INTERNAL= 4,   // Internal error
+  SIM_OK = 0,           // Success
+  SIM_ERR_TIMEOUT = 1,  // TLP completion timeout
+  SIM_ERR_BADCMD = 2,   // Unknown command
+  SIM_ERR_NOLINK = 3,   // Link not up
+  SIM_ERR_INTERNAL = 4, // Internal error
 };
 
 // Request packet (host -> sim)
 struct SimRequest {
-    uint32_t cmd;          // SimCmd
-    uint32_t offset;       // BAR offset
-    uint64_t data;         // Write data (for write commands)
-    uint32_t reserved[2];  // Padding to 24 bytes
+  uint32_t cmd;         // SimCmd
+  uint32_t offset;      // BAR offset
+  uint64_t data;        // Write data (for write commands)
+  uint32_t reserved[2]; // Padding to 24 bytes
 };
 
 // Response packet (sim -> host)
 struct SimResponse {
-    uint32_t status;       // SimStatus
-    uint32_t reserved;     // Padding
-    uint64_t data;         // Read data (for read commands)
+  uint32_t status;   // SimStatus
+  uint32_t reserved; // Padding
+  uint64_t data;     // Read data (for read commands)
 };
 
 // Compile-time size checks

@@ -394,7 +394,7 @@ module pcie_axi_bridge
                 TX_BAR_WR_ADDR: begin
                     if (s_axi_awready) s_axi_awvalid <= 0;
                     if (s_axi_wready)  s_axi_wvalid <= 0;
-                    if ((s_axi_awready || !s_axi_awvalid) && 
+                    if ((s_axi_awready || !s_axi_awvalid) &&
                         (s_axi_wready || !s_axi_wvalid)) begin
                         s_axi_bready <= 1;
                         tx_state <= TX_BAR_WR_RESP;
@@ -424,7 +424,7 @@ module pcie_axi_bridge
                     if (s_axi_rvalid) begin
                         s_axi_rready <= 0;
                         bar_cpl_status <= s_axi_rresp;
-                        
+
                         // Store 64-bit (2 DW = 8 bytes) data into buffer
                         case (bar_dw_count[2:1])  // Which 64-bit slot (0-3)
                             2'd0: bar_cpl_buffer[63:0]   <= s_axi_rdata;
@@ -432,10 +432,10 @@ module pcie_axi_bridge
                             2'd2: bar_cpl_buffer[191:128] <= s_axi_rdata;
                             2'd3: bar_cpl_buffer[255:192] <= s_axi_rdata;
                         endcase
-                        
+
                         bar_dw_count <= bar_dw_count + 4'd2;
                         bar_req_addr <= bar_req_addr + 32'd8;
-                        
+
                         // Buffer will be full after this (8 DW) or is this the last data?
                         // dw_count before update: 0,2,4,6 -> after: 2,4,6,8
                         // Send CplD when: buffer full (count will be 8) OR we've read all needed bytes
@@ -458,7 +458,7 @@ module pcie_axi_bridge
                     logic [3:0] cpl_dw_this;
                     cpl_dw_this = bar_dw_count;  // DWs collected
                     cpl_bytes_this = {cpl_dw_this, 2'b00};  // * 4
-                    
+
                     // Build CplD TLP header
                     tx_st_sop <= 1;
                     tx_st_eop <= 1;
@@ -466,7 +466,7 @@ module pcie_axi_bridge
                     tx_st_dvalid <= 1;
                     tx_cpl_hdr_dec <= 1;
                     tx_cpl_data_dec <= 1;
-                    
+
                     tx_hdr_r <= {
                         // DW0: Fmt=010 (3DW+data), Type=01010 (CplD), Length in DW
                         {3'b010, 5'b01010, 8'b0, 6'b0, 6'b0, cpl_dw_this},
@@ -487,13 +487,13 @@ module pcie_axi_bridge
                         tx_st_dvalid <= 0;
                         tx_st_sop <= 0;
                         tx_st_eop <= 0;
-                        
+
                         // Update byte count (sent bar_dw_count * 4 bytes)
                         bar_bytes_remaining <= bar_bytes_remaining - {6'b0, bar_dw_count, 2'b00};
                         // Update lower addr for next CplD
                         bar_req_lower_addr <= bar_req_lower_addr + {bar_dw_count[2:0], 2'b00};
                         bar_first_cpl <= 0;
-                        
+
                         // More data to read?
                         if (bar_bytes_remaining > {6'b0, bar_dw_count, 2'b00}) begin
                             // Reset buffer for next CplD
@@ -605,7 +605,7 @@ module pcie_axi_bridge
     //=========================================================================
     assign tx_st_hdr = tx_hdr_r;
     assign tx_st_data = tx_data_r;
-    
+
     // Only accept new RX TLPs when in IDLE state
     assign rx_st_ready = (tx_state == TX_IDLE);
 

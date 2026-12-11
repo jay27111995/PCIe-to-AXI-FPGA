@@ -129,7 +129,7 @@ void bandwidth_test(PCIe::BAR &bar, void *host_buf, uint64_t host_iova,
 //=============================================================================
 // Latency test: small transfers to measure round-trip time
 //=============================================================================
-void latency_test(PCIe::BAR &bar, void *host_buf, uint64_t host_iova,
+void latency_test(PCIe::BAR &bar, void * /*host_buf*/, uint64_t host_iova,
                   int iterations) {
   printf("\n=== Latency Test (8-byte transfers) ===\n");
   printf("Iterations: %d\n\n", iterations);

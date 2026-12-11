@@ -68,7 +68,7 @@ module axi_ram
                 s_axi_wready <= 0;
                 s_axi_bvalid <= 1;
             end
-            
+
             // Stage 2: Response accepted, back to idle
             if (s_axi_bvalid && s_axi_bready) begin
                 s_axi_bvalid <= 0;
@@ -100,14 +100,14 @@ module axi_ram
                 s_axi_arready <= 0;
                 read_pending <= 1;
             end
-            
+
             // Stage 2: BRAM data ready, present and wait for rready
             if (read_pending) begin
                 s_axi_rdata <= mem[rd_addr_latched];
                 s_axi_rvalid <= 1;
                 read_pending <= 0;
             end
-            
+
             // When master accepts, go back to idle
             if (s_axi_rvalid && s_axi_rready) begin
                 s_axi_rvalid <= 0;

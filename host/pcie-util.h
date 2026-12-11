@@ -29,7 +29,7 @@ class Function {
 public:
   Function(const std::string &deviceStr);
   ~Function();
-  void* createDmaArea(uint64_t size, uint64_t iova);
+  void *createDmaArea(uint64_t size, uint64_t iova);
 
   std::array<std::optional<BaseAddressRegister>, 6> BARs;
   int mDeviceFd = 0;
@@ -48,27 +48,27 @@ private:
 
 class SimBAR {
 public:
-  SimBAR(const std::string& socketPath);
+  SimBAR(const std::string &socketPath);
   ~SimBAR();
-  
+
   bool connect();
   void disconnect();
   bool isConnected() const { return mSocketFd >= 0; }
-  
+
   void write32(uint64_t offset, uint32_t value);
   void write64(uint64_t offset, uint64_t value);
   uint32_t read32(uint64_t offset);
   uint64_t read64(uint64_t offset);
-  
+
   void reset();
-  uint64_t getStatus();  // Returns cycle count
-  void shutdown();       // Tell server to exit
-  
+  uint64_t getStatus(); // Returns cycle count
+  void shutdown();      // Tell server to exit
+
   // DMA memory simulation
   bool dmaMap(uint64_t iova, uint64_t size);
   void dmaUnmap(uint64_t iova);
-  uint64_t dmaRead(uint64_t iova);   // Read from simulated host memory
-  void dmaWrite(uint64_t iova, uint64_t data);  // Write to simulated host memory
+  uint64_t dmaRead(uint64_t iova); // Read from simulated host memory
+  void dmaWrite(uint64_t iova, uint64_t data); // Write to simulated host memory
 
 private:
   std::string mSocketPath;
@@ -76,7 +76,7 @@ private:
 };
 
 // Helper to check if running in simulation mode
-bool isSimulationMode(const std::string& deviceStr);
+bool isSimulationMode(const std::string &deviceStr);
 
 //=============================================================================
 // BAR - Abstract interface that both BaseAddressRegister and SimBAR implement
@@ -95,25 +95,35 @@ public:
 // Wrapper to make BaseAddressRegister usable as BAR
 class HwBAR : public BAR {
 public:
-  HwBAR(BaseAddressRegister& bar) : mBar(bar) {}
-  void write32(uint64_t offset, uint32_t value) override { mBar.write32(offset, value); }
-  void write64(uint64_t offset, uint64_t value) override { mBar.write64(offset, value); }
+  HwBAR(BaseAddressRegister &bar) : mBar(bar) {}
+  void write32(uint64_t offset, uint32_t value) override {
+    mBar.write32(offset, value);
+  }
+  void write64(uint64_t offset, uint64_t value) override {
+    mBar.write64(offset, value);
+  }
   uint32_t read32(uint64_t offset) override { return mBar.read32(offset); }
   uint64_t read64(uint64_t offset) override { return mBar.read64(offset); }
+
 private:
-  BaseAddressRegister& mBar;
+  BaseAddressRegister &mBar;
 };
 
 // Wrapper to make SimBAR usable as BAR
 class SimBARWrapper : public BAR {
 public:
-  SimBARWrapper(SimBAR& sim) : mSim(sim) {}
-  void write32(uint64_t offset, uint32_t value) override { mSim.write32(offset, value); }
-  void write64(uint64_t offset, uint64_t value) override { mSim.write64(offset, value); }
+  SimBARWrapper(SimBAR &sim) : mSim(sim) {}
+  void write32(uint64_t offset, uint32_t value) override {
+    mSim.write32(offset, value);
+  }
+  void write64(uint64_t offset, uint64_t value) override {
+    mSim.write64(offset, value);
+  }
   uint32_t read32(uint64_t offset) override { return mSim.read32(offset); }
   uint64_t read64(uint64_t offset) override { return mSim.read64(offset); }
+
 private:
-  SimBAR& mSim;
+  SimBAR &mSim;
 };
 
 } // namespace PCIe

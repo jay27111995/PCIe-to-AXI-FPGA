@@ -157,7 +157,7 @@ module top
     //=========================================================================
     logic [31:0] global_timestamp;
     logic        clear_timestamp;
-    
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             global_timestamp <= 0;
@@ -188,7 +188,7 @@ module top
     logic        pcie_snf_arready, pcie_snf_rvalid;
     logic [63:0] pcie_snf_rdata;
     logic        pcie_snf_awready, pcie_snf_wready, pcie_snf_bvalid;
-    
+
     // Clear timestamp when any sniffer is cleared
     wire pcie_clear = wr_to_pcie_snf && brg_awvalid && brg_wvalid && brg_wdata[2];
     wire axi_slv_clear = wr_to_axi_slv && brg_awvalid && brg_wvalid && brg_wdata[2];
@@ -361,13 +361,13 @@ module top
                          rd_to_axi_mst  ? axi_mst_arready : 1'b1;
 
     assign brg_rvalid_mux = dma_s_rvalid | ram_bar_rvalid | pcie_snf_rvalid | axi_slv_rvalid | axi_mst_rvalid;
-    
+
     assign brg_rdata_mux  = dma_s_rvalid     ? dma_s_rdata :
                             ram_bar_rvalid   ? ram_bar_rdata :
                             pcie_snf_rvalid  ? pcie_snf_rdata :
                             axi_slv_rvalid   ? axi_slv_rdata :
                             axi_mst_rvalid   ? axi_mst_rdata : 64'hDEAD_BEEF;
-    
+
     assign brg_rresp_mux  = dma_s_rvalid ? dma_s_rresp : (ram_bar_rvalid ? ram_bar_rresp : 2'b00);
 
     //=========================================================================

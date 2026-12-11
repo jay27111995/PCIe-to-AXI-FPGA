@@ -171,7 +171,8 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
 
   printf("\n=== PCIe Trace (%d entries) ===\n", to_dump);
   printf("  #  | Dir | Time (ns) | Type | Len | Details\n");
-  printf("-----+-----+-----------+------+-----+--------------------------------------------------\n");
+  printf("-----+-----+-----------+------+-----+--------------------------------"
+         "------------------\n");
 
   for (int i = 0; i < to_dump && i < PCIE_DEPTH; i++) {
     uint64_t base = PCIE_TRACE + i * PCIE_ENTRY_SIZE;
@@ -207,15 +208,15 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
       uint16_t req_id = (dw3_or_1 >> 16) & 0xFFFF;
       uint8_t tag = (dw3_or_1 >> 8) & 0xFF;
       uint64_t addr = (fmt & 1) ? ((uint64_t)dw2 << 32) | dw1 : dw1;
-      snprintf(details, sizeof(details),
-               "addr=0x%08lx tag=0x%02x req=%04x", addr, tag, req_id);
+      snprintf(details, sizeof(details), "addr=0x%08lx tag=0x%02x req=%04x",
+               addr, tag, req_id);
     } else if (type == 0x00 && (fmt == 2 || fmt == 3)) {
       // MWr - Memory Write
       uint16_t req_id = (dw3_or_1 >> 16) & 0xFFFF;
       uint8_t tag = (dw3_or_1 >> 8) & 0xFF;
       uint64_t addr = (fmt & 1) ? ((uint64_t)dw2 << 32) | dw1 : dw1;
-      snprintf(details, sizeof(details),
-               "addr=0x%08lx tag=0x%02x req=%04x", addr, tag, req_id);
+      snprintf(details, sizeof(details), "addr=0x%08lx tag=0x%02x req=%04x",
+               addr, tag, req_id);
     } else if (type == 0x0A) {
       // CplD - Completion with Data
       // DW1: completer_id[31:16], status[15:13], bcm[12], byte_count[11:0]
@@ -227,18 +228,19 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
       uint8_t tag = (dw2 >> 8) & 0xFF;
       uint8_t lower_addr = dw2 & 0x7F;
       snprintf(details, sizeof(details),
-               "tag=0x%02x cpl=%04x->req=%04x bc=%d la=0x%02x%s",
-               tag, completer_id, req_id, byte_count, lower_addr,
+               "tag=0x%02x cpl=%04x->req=%04x bc=%d la=0x%02x%s", tag,
+               completer_id, req_id, byte_count, lower_addr,
                status ? " ERR" : "");
     } else {
-      snprintf(details, sizeof(details), "raw: %08x %08x %08x %08x",
-               dw0, dw3_or_1, dw2, dw1);
+      snprintf(details, sizeof(details), "raw: %08x %08x %08x %08x", dw0,
+               dw3_or_1, dw2, dw1);
     }
 
-    printf("%4d | %s  | %9u | %-4s | %3d | %s\n",
-           i, dir ? "TX" : "RX", time_ns, tlp_type_name(fmt, type), length, details);
+    printf("%4d | %s  | %9u | %-4s | %3d | %s\n", i, dir ? "TX" : "RX", time_ns,
+           tlp_type_name(fmt, type), length, details);
   }
-  printf("\n     Raw header: [DW0 DW1/DW3 DW2 DW1] - use 'dump_debug <dev> last' for full header\n");
+  printf("\n     Raw header: [DW0 DW1/DW3 DW2 DW1] - use 'dump_debug <dev> "
+         "last' for full header\n");
 }
 
 //=============================================================================
@@ -271,11 +273,16 @@ void axi_stop(PCIe::BAR &bar, uint32_t base) { bar.write64(base, CTRL_STOP); }
 // AXI response code names
 const char *axi_resp_name(int resp) {
   switch (resp) {
-    case 0: return "OKAY";
-    case 1: return "EXOK";
-    case 2: return "SLVERR";
-    case 3: return "DECERR";
-    default: return "???";
+  case 0:
+    return "OKAY";
+  case 1:
+    return "EXOK";
+  case 2:
+    return "SLVERR";
+  case 3:
+    return "DECERR";
+  default:
+    return "???";
   }
 }
 
@@ -286,8 +293,10 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
       (count > 0 && (uint64_t)count < entry_count) ? count : entry_count;
 
   printf("\n=== %s Trace (%d entries) ===\n", name, to_dump);
-  printf("  #  | Ch  | Phase | Time (ns) |   Address  | Data               | Resp\n");
-  printf("-----+-----+-------+-----------+------------+--------------------+------\n");
+  printf("  #  | Ch  | Phase | Time (ns) |   Address  | Data               | "
+         "Resp\n");
+  printf("-----+-----+-------+-----------+------------+--------------------+---"
+         "---\n");
 
   uint32_t trace_base = base + 0x040;
 
@@ -301,17 +310,25 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
     uint32_t addr = qw0 & 0xFFFFFFFF;
     uint32_t cycles = qw2 & 0xFFFFFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
-    int ch = (qw3 >> 9) & 1;      // channel: 0=write, 1=read
-    int phase = (qw3 >> 10) & 3;  // phase: 0=addr, 1=data, 2=resp
-    int resp = qw3 & 3;           // AXI response code (for phase=2)
+    int ch = (qw3 >> 9) & 1;     // channel: 0=write, 1=read
+    int phase = (qw3 >> 10) & 3; // phase: 0=addr, 1=data, 2=resp
+    int resp = qw3 & 3;          // AXI response code (for phase=2)
 
     const char *phase_str;
     const char *ch_str = ch ? "AR/R" : "AW/W";
     switch (phase) {
-      case 0: phase_str = ch ? " AR " : " AW "; break;
-      case 1: phase_str = ch ? " R  " : " W  "; break;
-      case 2: phase_str = ch ? "Rdat" : " B  "; break;
-      default: phase_str = " ?? "; break;
+    case 0:
+      phase_str = ch ? " AR " : " AW ";
+      break;
+    case 1:
+      phase_str = ch ? " R  " : " W  ";
+      break;
+    case 2:
+      phase_str = ch ? "Rdat" : " B  ";
+      break;
+    default:
+      phase_str = " ?? ";
+      break;
     }
 
     char resp_str[16] = "-";
@@ -319,8 +336,8 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
       snprintf(resp_str, sizeof(resp_str), "%s", axi_resp_name(resp));
     }
 
-    printf("%4d | %s | %s | %9u | 0x%08x | 0x%016lx | %s\n",
-           i, ch_str, phase_str, time_ns, addr, qw1, resp_str);
+    printf("%4d | %s | %s | %9u | 0x%08x | 0x%016lx | %s\n", i, ch_str,
+           phase_str, time_ns, addr, qw1, resp_str);
   }
 }
 
@@ -436,10 +453,10 @@ void self_test(PCIe::BAR &bar) {
 // Merged Trace - all events sorted by timestamp
 //=============================================================================
 struct TraceEntry {
-  uint32_t cycles;    // Raw cycle count
-  uint32_t time_ns;   // Time in nanoseconds
-  char source;        // 'P'=PCIe, 'S'=AXI Slave, 'M'=AXI Master
-  char direction;     // 'R'=RX/Read, 'T'=TX/Write
+  uint32_t cycles;  // Raw cycle count
+  uint32_t time_ns; // Time in nanoseconds
+  char source;      // 'P'=PCIe, 'S'=AXI Slave, 'M'=AXI Master
+  char direction;   // 'R'=RX/Read, 'T'=TX/Write
   std::string info;
 
   bool operator<(const TraceEntry &o) const { return cycles < o.cycles; }
@@ -490,8 +507,9 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
       uint8_t tag = (dw2 >> 8) & 0xFF;
       uint16_t completer_id = (dw3_or_1 >> 16) & 0xFFFF;
       uint16_t req_id = (dw2 >> 16) & 0xFFFF;
-      snprintf(buf, sizeof(buf), "CplD len=%-3d tag=0x%02x cpl=%04x->req=%04x bc=%d",
-               length, tag, completer_id, req_id, byte_count);
+      snprintf(buf, sizeof(buf),
+               "CplD len=%-3d tag=0x%02x cpl=%04x->req=%04x bc=%d", length, tag,
+               completer_id, req_id, byte_count);
     } else {
       snprintf(buf, sizeof(buf), "%-4s len=%-3d [%08x %08x %08x %08x]",
                tlp_type_name(fmt, type), length, dw0, dw3_or_1, dw2, dw1);
@@ -518,10 +536,18 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
 
     const char *phase_str;
     switch (phase) {
-      case 0: phase_str = ch ? "AR" : "AW"; break;
-      case 1: phase_str = ch ? "R " : "W "; break;
-      case 2: phase_str = ch ? "Rd" : "B "; break;
-      default: phase_str = "??"; break;
+    case 0:
+      phase_str = ch ? "AR" : "AW";
+      break;
+    case 1:
+      phase_str = ch ? "R " : "W ";
+      break;
+    case 2:
+      phase_str = ch ? "Rd" : "B ";
+      break;
+    default:
+      phase_str = "??";
+      break;
     }
 
     char buf[128];
@@ -529,8 +555,8 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
       snprintf(buf, sizeof(buf), "%s addr=0x%04x data=0x%016lx resp=%s",
                phase_str, addr, qw1, axi_resp_name(resp));
     } else {
-      snprintf(buf, sizeof(buf), "%s addr=0x%04x data=0x%016lx",
-               phase_str, addr, qw1);
+      snprintf(buf, sizeof(buf), "%s addr=0x%04x data=0x%016lx", phase_str,
+               addr, qw1);
     }
 
     entries.push_back({cycles, time_ns, 'S', ch ? 'R' : 'W', buf});
@@ -554,10 +580,18 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
 
     const char *phase_str;
     switch (phase) {
-      case 0: phase_str = ch ? "AR" : "AW"; break;
-      case 1: phase_str = ch ? "R " : "W "; break;
-      case 2: phase_str = ch ? "Rd" : "B "; break;
-      default: phase_str = "??"; break;
+    case 0:
+      phase_str = ch ? "AR" : "AW";
+      break;
+    case 1:
+      phase_str = ch ? "R " : "W ";
+      break;
+    case 2:
+      phase_str = ch ? "Rd" : "B ";
+      break;
+    default:
+      phase_str = "??";
+      break;
     }
 
     char buf[128];
@@ -565,8 +599,8 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
       snprintf(buf, sizeof(buf), "%s addr=0x%08x data=0x%016lx resp=%s",
                phase_str, addr, qw1, axi_resp_name(resp));
     } else {
-      snprintf(buf, sizeof(buf), "%s addr=0x%08x data=0x%016lx",
-               phase_str, addr, qw1);
+      snprintf(buf, sizeof(buf), "%s addr=0x%08x data=0x%016lx", phase_str,
+               addr, qw1);
     }
 
     entries.push_back({cycles, time_ns, 'M', ch ? 'R' : 'W', buf});
@@ -580,7 +614,8 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
       (count > 0 && count < (int)entries.size()) ? count : entries.size();
   printf("\n=== Merged Trace (%d entries) ===\n", to_show);
   printf("  #  | Src  | Time (ns) | Info\n");
-  printf("-----+------+-----------+--------------------------------------------------\n");
+  printf("-----+------+-----------+--------------------------------------------"
+         "------\n");
 
   for (int i = 0; i < to_show; i++) {
     const auto &e = entries[i];
