@@ -472,27 +472,31 @@ void measure_latency(PCIe::BAR &bar) {
   printf("3. AXI Write (W -> B response):\n");
   uint32_t axi_wr[N];
   for (int i = 0; i < N; i++) {
-    // Clear and start only AXI slave sniffer
-    axi_clear(bar, AXI_SLV_BASE);
-    axi_start(bar, AXI_SLV_BASE);
+    // Use all sniffers like test_rw does
+    clear_all(bar);
+    start_all(bar);
+    printf("   Writing to RAM[0x1000]...\n");  // Printf like test_rw
     bar.write64(0x1000, 0x12345678);
-    axi_stop(bar, AXI_SLV_BASE);
+    stop_all(bar);
 
     uint32_t w_t = 0, b_t = 0;
     int cnt = bar.read64(AXI_SLV_BASE + 0x010);
+    if (i == 0) printf("   [debug] entry_count=%d\n", cnt);
     for (int j = 0; j < cnt && j < AXI_SLV_DEPTH; j++) {
       uint64_t b = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
-      uint32_t addr = bar.read64(b) & 0xFFFF;
+      uint32_t addr = bar.read64(b) & 0xFFFFFFFF;
       uint32_t ns = (bar.read64(b + 16) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
       uint64_t meta = bar.read64(b + 24);
       int ch = (meta >> 9) & 1;
       int ph = (meta >> 10) & 3;
+      if (i == 0 && j < 10) printf("   [debug] j=%d addr=0x%08x ch=%d ph=%d ns=%u\n", j, addr, ch, ph, ns);
       // W phase to RAM (0x1xxx)
       if (ch == 0 && ph == 1 && (addr & 0xF000) == 0x1000) w_t = ns;
       // B phase after W found
       if (ch == 0 && ph == 2 && w_t > 0 && b_t == 0) b_t = ns;
     }
     axi_wr[i] = (b_t > w_t) ? b_t - w_t : 0;
+    if (i == 0) break;  // Just one sample for now
   }
   uint32_t sum3 = 0;
   for (int i = 0; i < N; i++) { printf("%u ", axi_wr[i]); sum3 += axi_wr[i]; }
