@@ -11,6 +11,7 @@
 
 #include "../host/sim_protocol.h"
 #include "Vtop.h"
+#include "Vtop___024root.h" // For internal signals
 #include <verilated.h>
 
 #include <cstdio>
@@ -45,7 +46,21 @@ uint8_t next_tag =
 // Simulation helpers
 //=============================================================================
 
+// DMA completion queue (completions to send to FPGA for DMA reads)
+struct DmaCpl {
+  uint8_t tag;
+  uint64_t data;
+};
+std::vector<DmaCpl> dma_cpl_queue;
+
 void tick() {
+  // Clock edges FIRST (match tb_rtile.cpp)
+  dut->clk = 0;
+  dut->eval();
+  dut->clk = 1;
+  dut->eval();
+  cycle++;
+
   // Handle DMA TLP requests (from FPGA to host memory)
   if (dut->tx_st_hvalid && dut->tx_st_sop) {
     uint32_t dw0 = dut->tx_st_hdr[3];
@@ -57,10 +72,11 @@ void tick() {
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
       uint64_t data = host_mem.count(addr) ? host_mem[addr] : 0;
-      // Queue completion
-      pending_cpls.push_back({tag, true, data, false});
+      // Queue completion to send back to FPGA
+      dma_cpl_queue.push_back({tag, data});
       if (verbose)
-        printf("  [SIM] DMA MRd64: addr=0x%lx -> data=0x%lx\n", addr, data);
+        printf("  [SIM] DMA MRd64: addr=0x%lx tag=0x%02x -> data=0x%lx\n", addr,
+               tag, data);
     } else if (fmt == 0b011 && type == 0b00000) { // MWr64 (DMA write to host)
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
@@ -69,10 +85,10 @@ void tick() {
       if (verbose)
         printf("  [SIM] DMA MWr64: addr=0x%lx <- data=0x%lx\n", addr, data);
     } else if (fmt == 0b010 &&
-               type == 0b01010) { // CplD (completion for our reads)
+               type == 0b01010) { // CplD (completion for our BAR reads)
       uint8_t tag = (dut->tx_st_hdr[1] >> 8) & 0xFF;
       uint64_t data = ((uint64_t)dut->tx_st_data[1] << 32) | dut->tx_st_data[0];
-      // Find and complete the pending request
+      // Find and complete the pending BAR read request
       for (auto &cpl : pending_cpls) {
         if (cpl.valid && cpl.tag == tag && !cpl.done) {
           cpl.data = data;
@@ -85,18 +101,9 @@ void tick() {
     }
   }
 
-  // Send DMA completions to FPGA (for DMA reads from host)
-  static std::vector<PendingCpl> dma_cpls;
-  for (auto it = pending_cpls.begin(); it != pending_cpls.end();) {
-    if (it->valid && !it->done && it->tag < 0x80) { // DMA completion (low tags)
-      dma_cpls.push_back(*it);
-      it->done = true;
-    }
-    ++it;
-  }
-
-  if (!dma_cpls.empty() && dut->rx_st_ready) {
-    auto &cpl = dma_cpls[0];
+  // Send DMA completions to FPGA (respond to FPGA's MRd requests)
+  if (!dma_cpl_queue.empty() && dut->rx_st_ready) {
+    auto &cpl = dma_cpl_queue[0];
     dut->rx_st_hdr[3] = (0b010 << 29) | (0b01010 << 24) | 2; // CplD, 2 DW
     dut->rx_st_hdr[2] = (0x0100 << 16) | 8; // Completer ID, byte count
     dut->rx_st_hdr[1] = (0x0100 << 16) | (cpl.tag << 8); // Requester ID, tag
@@ -107,20 +114,22 @@ void tick() {
     dut->rx_st_eop = 1;
     dut->rx_st_hvalid = 1;
     dut->rx_st_dvalid = 1;
-    dma_cpls.erase(dma_cpls.begin());
-  } else if (dut->rx_st_ready && !dut->rx_st_hvalid) {
-    // Clear signals when idle
+    if (verbose)
+      printf("  [SIM] Sending CplD for tag 0x%02x data=0x%016lx (cycle %lu)\n",
+             cpl.tag, cpl.data, cycle);
+    dma_cpl_queue.erase(dma_cpl_queue.begin());
+  } else if (dut->rx_st_ready) {
+    // Clear RX signals when ready and no pending completions (match tb_rtile
+    // behavior)
+    for (int i = 0; i < 4; i++)
+      dut->rx_st_hdr[i] = 0;
+    for (int i = 0; i < 8; i++)
+      dut->rx_st_data[i] = 0;
     dut->rx_st_sop = 0;
     dut->rx_st_eop = 0;
     dut->rx_st_hvalid = 0;
     dut->rx_st_dvalid = 0;
   }
-
-  dut->clk = 0;
-  dut->eval();
-  dut->clk = 1;
-  dut->eval();
-  cycle++;
 }
 
 void reset() {
@@ -168,6 +177,7 @@ void reset() {
     tick();
 
   pending_cpls.clear();
+  dma_cpl_queue.clear();
   host_mem.clear();
   next_tag = 0x80;
 
@@ -210,7 +220,8 @@ void send_mwr(uint32_t addr, uint64_t data) {
   dut->rx_st_dvalid = 0;
 
   if (verbose)
-    printf("[SIM] MWr: addr=0x%04x data=0x%016lx\n", addr, data);
+    printf("[SIM] MWr: addr=0x%04x data=0x%016lx (cycle %lu)\n", addr, data,
+           cycle);
 }
 
 bool send_mrd(uint32_t addr, uint8_t tag, uint64_t *result,
@@ -239,7 +250,7 @@ bool send_mrd(uint32_t addr, uint8_t tag, uint64_t *result,
   dut->rx_st_hvalid = 0;
 
   if (verbose)
-    printf("[SIM] MRd: addr=0x%04x tag=0x%02x\n", addr, tag);
+    printf("[SIM] MRd: addr=0x%04x tag=0x%02x (cycle %lu)\n", addr, tag, cycle);
 
   // Wait for completion
   for (int i = 0; i < timeout; i++) {
@@ -292,9 +303,16 @@ int handle_request(const SimRequest &req, SimResponse &resp) {
 
   case SIM_CMD_WRITE64:
     send_mwr(req.offset, req.data);
-    // Run a few cycles for write to complete
-    for (int i = 0; i < 10; i++)
-      tick();
+    // Run cycles for write to complete
+    // If writing to DMA control register (0x0000), run extra cycles for DMA
+    if (req.offset == 0x0000 && req.data != 0) {
+      // DMA start - run 200 cycles to allow transfer to complete
+      for (int i = 0; i < 200; i++)
+        tick();
+    } else {
+      for (int i = 0; i < 10; i++)
+        tick();
+    }
     break;
 
   case SIM_CMD_READ32: {
@@ -344,6 +362,50 @@ int handle_request(const SimRequest &req, SimResponse &resp) {
   case SIM_CMD_EXIT:
     running = false;
     break;
+
+  case SIM_CMD_DMA_MAP: {
+    // Map a DMA region: req.offset = iova, req.data = size
+    // We just track that this region exists; actual memory is in host_mem map
+    uint64_t iova = req.offset | ((uint64_t)(req.reserved[0]) << 32);
+    uint64_t size = req.data;
+    if (verbose)
+      printf("[SIM] DMA_MAP: iova=0x%lx size=0x%lx\n", iova, size);
+    // Pre-initialize the region to 0
+    for (uint64_t off = 0; off < size; off += 8) {
+      if (!host_mem.count(iova + off)) {
+        host_mem[iova + off] = 0;
+      }
+    }
+    resp.data = size; // Return mapped size
+    break;
+  }
+
+  case SIM_CMD_DMA_UNMAP: {
+    // Unmap a DMA region (optional cleanup)
+    uint64_t iova = req.offset | ((uint64_t)(req.reserved[0]) << 32);
+    if (verbose)
+      printf("[SIM] DMA_UNMAP: iova=0x%lx\n", iova);
+    // Don't actually clear - keep data for verification
+    break;
+  }
+
+  case SIM_CMD_DMA_READ: {
+    // Read from simulated host memory (for verification by host)
+    uint64_t iova = req.offset | ((uint64_t)(req.reserved[0]) << 32);
+    resp.data = host_mem.count(iova) ? host_mem[iova] : 0xDEADDEADDEADDEADULL;
+    if (verbose)
+      printf("[SIM] DMA_READ: iova=0x%lx -> 0x%lx\n", iova, resp.data);
+    break;
+  }
+
+  case SIM_CMD_DMA_WRITE: {
+    // Write to simulated host memory (for setup by host)
+    uint64_t iova = req.offset | ((uint64_t)(req.reserved[0]) << 32);
+    host_mem[iova] = req.data;
+    if (verbose)
+      printf("[SIM] DMA_WRITE: iova=0x%lx <- 0x%lx\n", iova, req.data);
+    break;
+  }
 
   default:
     resp.status = SIM_ERR_BADCMD;

@@ -94,6 +94,7 @@ module axi_sniffer #(
     //=========================================================================
     wire aw_handshake = axi_awvalid && axi_awready;
     wire w_handshake  = axi_wvalid  && axi_wready;
+    wire b_handshake  = axi_bvalid  && axi_bready;
     wire ar_handshake = axi_arvalid && axi_arready;
     wire r_handshake  = axi_rvalid  && axi_rready;
 
@@ -101,6 +102,8 @@ module axi_sniffer #(
 
     //=========================================================================
     // Capture logic
+    // Channel encoding: 0=write, 1=read
+    // Phase encoding: 0=addr/req (AW/AR), 1=data (W), 2=resp (B/R)
     //=========================================================================
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -125,13 +128,24 @@ module axi_sniffer #(
                 trace_ram[{write_ptr, 2'd0}] <= {32'b0, pending_awvalid ? pending_awaddr : axi_awaddr};
                 trace_ram[{write_ptr, 2'd1}] <= axi_wdata;
                 trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
-                trace_ram[{write_ptr, 2'd3}] <= {54'b0, 1'b0, 1'b0, axi_wstrb};  // channel=0 (write), phase=0 (req)
+                trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd1, 1'b0, 1'b0, axi_wstrb};  // ch=0(W), phase=1(data)
                 pending_awvalid <= 0;
                 write_ptr <= write_ptr + 1;
                 if (entry_count < DEPTH) entry_count <= entry_count + 1;
                 if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
             end else if (w_handshake) begin
                 pending_awvalid <= 0;
+            end
+
+            // Capture write response (B channel)
+            if (b_handshake && capture_ok) begin
+                trace_ram[{write_ptr, 2'd0}] <= 64'b0;  // No address for response
+                trace_ram[{write_ptr, 2'd1}] <= 64'b0;  // No data for B
+                trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
+                trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd2, 1'b0, 1'b0, 6'b0, axi_bresp};  // ch=0(W), phase=2(resp)
+                write_ptr <= write_ptr + 1;
+                if (entry_count < DEPTH) entry_count <= entry_count + 1;
+                if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
             end
 
             // Capture read request
@@ -141,7 +155,7 @@ module axi_sniffer #(
                     trace_ram[{write_ptr, 2'd0}] <= {32'b0, axi_araddr};
                     trace_ram[{write_ptr, 2'd1}] <= 64'b0;
                     trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
-                    trace_ram[{write_ptr, 2'd3}] <= {54'b0, 1'b1, 1'b0, 8'b0};  // channel=1 (read), phase=0 (req)
+                    trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd0, 1'b1, 1'b0, 8'b0};  // ch=1(R), phase=0(addr)
                     write_ptr <= write_ptr + 1;
                     if (entry_count < DEPTH) entry_count <= entry_count + 1;
                     if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
@@ -153,7 +167,7 @@ module axi_sniffer #(
                 trace_ram[{write_ptr, 2'd0}] <= 64'b0;  // No address for response
                 trace_ram[{write_ptr, 2'd1}] <= axi_rdata;
                 trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
-                trace_ram[{write_ptr, 2'd3}] <= {54'b0, 1'b1, 1'b1, 6'b0, axi_rresp};  // channel=1, phase=1 (resp)
+                trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd2, 1'b1, 1'b0, 6'b0, axi_rresp};  // ch=1(R), phase=2(resp)
                 write_ptr <= write_ptr + 1;
                 if (entry_count < DEPTH) entry_count <= entry_count + 1;
                 if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;

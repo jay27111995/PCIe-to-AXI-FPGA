@@ -63,6 +63,12 @@ public:
   void reset();
   uint64_t getStatus();  // Returns cycle count
   void shutdown();       // Tell server to exit
+  
+  // DMA memory simulation
+  bool dmaMap(uint64_t iova, uint64_t size);
+  void dmaUnmap(uint64_t iova);
+  uint64_t dmaRead(uint64_t iova);   // Read from simulated host memory
+  void dmaWrite(uint64_t iova, uint64_t data);  // Write to simulated host memory
 
 private:
   std::string mSocketPath;

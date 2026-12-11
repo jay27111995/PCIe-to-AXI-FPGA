@@ -327,3 +327,84 @@ void PCIe::SimBAR::shutdown() {
 
   disconnect();
 }
+
+bool PCIe::SimBAR::dmaMap(uint64_t iova, uint64_t size) {
+  if (!isConnected())
+    return false;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_DMA_MAP;
+  req.offset = iova & 0xFFFFFFFF;
+  req.reserved[0] = (iova >> 32) & 0xFFFFFFFF;
+  req.data = size;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: dmaMap send");
+    return false;
+  }
+
+  SimResponse resp;
+  if (read(mSocketFd, &resp, sizeof(resp)) != sizeof(resp)) {
+    perror("SimBAR: dmaMap recv");
+    return false;
+  }
+
+  return resp.status == SIM_OK;
+}
+
+void PCIe::SimBAR::dmaUnmap(uint64_t iova) {
+  if (!isConnected())
+    return;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_DMA_UNMAP;
+  req.offset = iova & 0xFFFFFFFF;
+  req.reserved[0] = (iova >> 32) & 0xFFFFFFFF;
+
+  write(mSocketFd, &req, sizeof(req));
+
+  SimResponse resp;
+  read(mSocketFd, &resp, sizeof(resp));
+}
+
+uint64_t PCIe::SimBAR::dmaRead(uint64_t iova) {
+  if (!isConnected())
+    return 0xDEADDEADDEADDEADULL;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_DMA_READ;
+  req.offset = iova & 0xFFFFFFFF;
+  req.reserved[0] = (iova >> 32) & 0xFFFFFFFF;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: dmaRead send");
+    return 0xDEADDEADDEADDEADULL;
+  }
+
+  SimResponse resp;
+  if (read(mSocketFd, &resp, sizeof(resp)) != sizeof(resp)) {
+    perror("SimBAR: dmaRead recv");
+    return 0xDEADDEADDEADDEADULL;
+  }
+
+  return resp.data;
+}
+
+void PCIe::SimBAR::dmaWrite(uint64_t iova, uint64_t data) {
+  if (!isConnected())
+    return;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_DMA_WRITE;
+  req.offset = iova & 0xFFFFFFFF;
+  req.reserved[0] = (iova >> 32) & 0xFFFFFFFF;
+  req.data = data;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: dmaWrite send");
+    return;
+  }
+
+  SimResponse resp;
+  read(mSocketFd, &resp, sizeof(resp));
+}

@@ -18,6 +18,10 @@ enum SimCmd : uint32_t {
     SIM_CMD_RESET   = 5,   // Reset the simulation
     SIM_CMD_STATUS  = 6,   // Get simulation status
     SIM_CMD_EXIT    = 7,   // Shutdown simulation server
+    SIM_CMD_DMA_MAP = 8,   // Map DMA memory region (iova, size, returns shmem id)
+    SIM_CMD_DMA_UNMAP = 9, // Unmap DMA memory region
+    SIM_CMD_DMA_READ = 10, // Read from simulated host memory (for verification)
+    SIM_CMD_DMA_WRITE = 11,// Write to simulated host memory (for setup)
 };
 
 // Status codes
