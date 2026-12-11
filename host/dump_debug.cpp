@@ -164,6 +164,9 @@ void pcie_dump_last(PCIe::BAR &bar) {
 // Clock period in nanoseconds (R-Tile Gen5 x16 = 500MHz = 2ns)
 #define CLOCK_PERIOD_NS 2
 
+// Forward declarations
+void pcie_dump_trace(PCIe::BAR &bar, int count);
+
 void pcie_dump_trace(PCIe::BAR &bar, int count) {
   uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
   int to_dump =
@@ -447,6 +450,10 @@ void self_test(PCIe::BAR &bar) {
 
   printf("\n");
   pcie_dump_last(bar);
+
+  // Show captured trace entries
+  printf("\n=== Captured Trace (%lu entries) ===\n", entry_count);
+  pcie_dump_trace(bar, entry_count > 10 ? 10 : entry_count);
 }
 
 //=============================================================================
