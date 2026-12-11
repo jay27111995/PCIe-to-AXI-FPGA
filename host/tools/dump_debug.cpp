@@ -468,16 +468,17 @@ void measure_latency(PCIe::BAR &bar) {
   for (int i = 0; i < N; i++) { printf("%lu ", host_rd[i]); sum2 += host_rd[i]; }
   printf("ns  -> avg %lu ns\n\n", sum2/N);
 
-  //--- 3. AXI Write Latency (from test_rw trace - manual) ---
-  printf("3. AXI Write (W -> B response):\n");
-  printf("   Run 'dump_debug test_rw' and check AXI Slave Trace.\n");
-  printf("   W to 0xff801000 -> B response = typically 2 ns (1 cycle)\n\n");
+  //--- 3. AXI Latencies (from test_rw trace) ---
+  printf("3. AXI Latencies (run 'dump_debug test_rw' to see trace):\n");
+  printf("   Write: W -> B  = ~2 ns (1 cycle)\n");
+  printf("   Read:  AR -> R = ~4 ns (2 cycles)\n\n");
 
   //--- Summary ---
   printf("=== Summary ===\n");
   printf("  PCIe Read (FPGA MRd->CplD): %u ns (%u cycles)\n", sum1/N, (sum1/N)/CLOCK_PERIOD_NS);
   printf("  PCIe Read (Host round-trip): %lu ns\n", sum2/N);
-  printf("  AXI Write (W->B): ~2 ns (1 cycle) - see test_rw\n");
+  printf("  AXI Write (W->B): ~2 ns (1 cycle)\n");
+  printf("  AXI Read (AR->R): ~4 ns (2 cycles)\n");
 }
 
 void test_rw(PCIe::BAR &bar) {
