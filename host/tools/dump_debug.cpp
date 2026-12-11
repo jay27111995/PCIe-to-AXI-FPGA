@@ -423,12 +423,13 @@ void dump_all_status(PCIe::BAR &bar) {
 // Latency Measurement
 //=============================================================================
 void measure_latency(PCIe::BAR &bar) {
-  printf("=== Latency Measurement ===\n\n");
+  printf("=== Latency Measurement ===\n");
+  printf("Target: RAM @ 0x1000, 8 bytes (64-bit), 10 samples each\n\n");
 
   const int N = 10;
 
   //--- 1. PCIe Read Latency (FPGA side: MRd -> CplD) ---
-  printf("1. PCIe Read (FPGA-side MRd -> CplD):\n");
+  printf("1. PCIe Read - FPGA internal (MRd RX -> CplD TX, from sniffer):\n");
   uint32_t pcie_rd[N];
   for (int i = 0; i < N; i++) {
     pcie_clear(bar);
@@ -452,11 +453,13 @@ void measure_latency(PCIe::BAR &bar) {
     pcie_rd[i] = (cpld_t > mrd_t) ? cpld_t - mrd_t : 0;
   }
   uint32_t sum1 = 0;
+  printf("   ");
   for (int i = 0; i < N; i++) { printf("%u ", pcie_rd[i]); sum1 += pcie_rd[i]; }
-  printf("ns  -> avg %u ns (%u cycles)\n\n", sum1/N, (sum1/N)/CLOCK_PERIOD_NS);
+  printf("ns\n");
+  printf("   avg: %u ns (%u cycles @ 500MHz)\n\n", sum1/N, (sum1/N)/CLOCK_PERIOD_NS);
 
   //--- 2. PCIe Read Latency (Host side: wall clock round-trip) ---
-  printf("2. PCIe Read (Host round-trip):\n");
+  printf("2. PCIe Read - Host round-trip (userspace MMIO, wall clock):\n");
   uint64_t host_rd[N];
   for (int i = 0; i < N; i++) {
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -465,11 +468,13 @@ void measure_latency(PCIe::BAR &bar) {
     host_rd[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
   }
   uint64_t sum2 = 0;
+  printf("   ");
   for (int i = 0; i < N; i++) { printf("%lu ", host_rd[i]); sum2 += host_rd[i]; }
-  printf("ns  -> avg %lu ns\n\n", sum2/N);
+  printf("ns\n");
+  printf("   avg: %lu ns (includes kernel + PCIe link + FPGA)\n\n", sum2/N);
 
   //--- 3. AXI Latencies (from test_rw trace) ---
-  printf("3. AXI Latencies (run 'dump_debug test_rw' to see trace):\n");
+  printf("3. AXI internal (from 'dump_debug test_rw' trace):\n");
   printf("   Write: W -> B  = ~2 ns (1 cycle)\n");
   printf("   Read:  AR -> R = ~4 ns (2 cycles)\n\n");
 
