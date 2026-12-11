@@ -38,7 +38,7 @@ bool wait_dma_done(PCIe::BAR &bar, int timeout_cycles = 10000) {
 //=============================================================================
 // H2C Test: Host memory -> FPGA RAM
 //=============================================================================
-bool test_h2c(PCIe::BAR &bar, PCIe::SimBAR *simBar, uint64_t iova,
+bool test_h2c(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf, uint64_t iova,
               uint32_t size) {
   printf("\n=== H2C DMA Test (Host -> FPGA) ===\n");
   printf("Size: %u bytes, IOVA: 0x%lx\n", size, iova);
@@ -49,6 +49,8 @@ bool test_h2c(PCIe::BAR &bar, PCIe::SimBAR *simBar, uint64_t iova,
     uint64_t pattern = 0xAABBCCDD00000000ULL | i; // H2C pattern
     if (simBar) {
       simBar->dmaWrite(iova + i, pattern);
+    } else if (hostBuf) {
+      *((volatile uint64_t *)((uint8_t *)hostBuf + i)) = pattern;
     }
   }
 
@@ -107,7 +109,7 @@ bool test_h2c(PCIe::BAR &bar, PCIe::SimBAR *simBar, uint64_t iova,
 //=============================================================================
 // C2H Test: FPGA RAM -> Host memory
 //=============================================================================
-bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, uint64_t iova,
+bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf, uint64_t iova,
               uint32_t size) {
   printf("\n=== C2H DMA Test (FPGA -> Host) ===\n");
   printf("Size: %u bytes, IOVA: 0x%lx\n", size, iova);
@@ -125,6 +127,8 @@ bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, uint64_t iova,
     for (uint32_t i = 0; i < size; i += 8) {
       simBar->dmaWrite(iova + i, 0);
     }
+  } else if (hostBuf) {
+    memset(hostBuf, 0, size);
   }
 
   // Configure DMA
@@ -153,17 +157,23 @@ bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, uint64_t iova,
   // Verify: Read back from host memory and check
   printf("Verifying data in host memory...\n");
   bool ok = true;
-  if (simBar) {
-    for (uint32_t i = 0; i < size; i += 8) {
-      uint64_t expected = 0xDDCCBBAA00000000ULL | i;
-      uint64_t actual = simBar->dmaRead(iova + i);
-      if (actual != expected) {
-        printf("  Mismatch at offset 0x%x: expected 0x%016lx, got 0x%016lx\n",
-               i, expected, actual);
-        ok = false;
-        if (i > 32)
-          break;
-      }
+  for (uint32_t i = 0; i < size; i += 8) {
+    uint64_t expected = 0xDDCCBBAA00000000ULL | i;
+    uint64_t actual;
+    if (simBar) {
+      actual = simBar->dmaRead(iova + i);
+    } else if (hostBuf) {
+      actual = *((volatile uint64_t *)((uint8_t *)hostBuf + i));
+    } else {
+      printf("  [X] FAIL: No host buffer available\n");
+      return false;
+    }
+    if (actual != expected) {
+      printf("  Mismatch at offset 0x%x: expected 0x%016lx, got 0x%016lx\n",
+             i, expected, actual);
+      ok = false;
+      if (i > 32)
+        break;
     }
   }
 
@@ -211,6 +221,7 @@ int main(int argc, char *argv[]) {
   std::unique_ptr<PCIe::SimBAR> simBar;
   std::unique_ptr<PCIe::Function> pf;
   PCIe::SimBAR *simBarRaw = nullptr;
+  void *hostDmaBuf = nullptr;
 
   // Fixed IOVA for DMA
   uint64_t iova = 0x100000000ULL; // 4GB mark
@@ -243,10 +254,13 @@ int main(int argc, char *argv[]) {
     hwBar.map();
     barPtr = std::make_unique<PCIe::HwBAR>(hwBar);
 
-    // For real hardware, we'd need to create a real DMA area
-    // void* host_buf = pf->createDmaArea(RAM_SIZE, iova);
-    printf("NOTE: Real hardware DMA test not fully implemented here.\n");
-    printf("      Use bw_test for real hardware DMA testing.\n");
+    // Create real DMA memory area
+    hostDmaBuf = pf->createDmaArea(RAM_SIZE, iova);
+    if (!hostDmaBuf) {
+      fprintf(stderr, "ERROR: Failed to create DMA area\n");
+      return 1;
+    }
+    printf("Created DMA buffer at VA %p, IOVA 0x%lx\n\n", hostDmaBuf, iova);
   }
 
   PCIe::BAR &bar = *barPtr;
@@ -269,12 +283,12 @@ int main(int argc, char *argv[]) {
     printf("  %s\n", ok ? "[OK] PASS" : "[X] FAIL");
     return ok ? 0 : 1;
   } else if (strcmp(cmd, "h2c") == 0) {
-    return test_h2c(bar, simBarRaw, iova, size) ? 0 : 1;
+    return test_h2c(bar, simBarRaw, hostDmaBuf, iova, size) ? 0 : 1;
   } else if (strcmp(cmd, "c2h") == 0) {
-    return test_c2h(bar, simBarRaw, iova, size) ? 0 : 1;
+    return test_c2h(bar, simBarRaw, hostDmaBuf, iova, size) ? 0 : 1;
   } else if (strcmp(cmd, "all") == 0) {
-    bool h2c_ok = test_h2c(bar, simBarRaw, iova, size);
-    bool c2h_ok = test_c2h(bar, simBarRaw, iova, size);
+    bool h2c_ok = test_h2c(bar, simBarRaw, hostDmaBuf, iova, size);
+    bool c2h_ok = test_c2h(bar, simBarRaw, hostDmaBuf, iova, size);
 
     printf("\n=== Summary ===\n");
     printf("H2C: %s\n", h2c_ok ? "PASS" : "FAIL");
