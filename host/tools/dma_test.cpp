@@ -224,9 +224,6 @@ void test_latency(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf, uint64_t 
   printf("Measures: MRd TX → CplD RX (host memory read as seen by FPGA)\n");
   printf("Size: %u bytes\n\n", size);
 
-  const int N = 10;
-  printf("Running %d H2C transfers and capturing sniffer timestamps...\n\n", N);
-
   // Set up host memory with test pattern
   for (uint32_t i = 0; i < size; i += 8) {
     uint64_t pattern = 0x1122334455667788ULL;
@@ -237,79 +234,80 @@ void test_latency(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf, uint64_t 
     }
   }
 
-  uint32_t latencies[N];
-  int valid_samples = 0;
+  // Do one H2C transfer with sniffer capture
+  printf("Running H2C DMA transfer with sniffer capture...\n\n");
 
-  for (int sample = 0; sample < N; sample++) {
-    // Clear destination RAM
-    for (uint32_t i = 0; i < size && i < RAM_SIZE; i += 8) {
-      bar.write64(RAM_BASE + i, 0);
-    }
+  // Clear destination RAM
+  for (uint32_t i = 0; i < size && i < RAM_SIZE; i += 8) {
+    bar.write64(RAM_BASE + i, 0);
+  }
 
-    // Clear and start sniffer
-    pcie_clear(bar);
-    pcie_start(bar);
+  // Clear and start sniffer
+  pcie_clear(bar);
+  pcie_start(bar);
 
-    // Configure and start H2C DMA
-    bar.write64(DMA_HOST_ADDR, iova);
-    bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
-    bar.write64(DMA_LENGTH, size);
-    bar.write64(DMA_CTRL, 0x1); // start H2C
+  // Configure and start H2C DMA
+  bar.write64(DMA_HOST_ADDR, iova);
+  bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
+  bar.write64(DMA_LENGTH, size);
+  bar.write64(DMA_CTRL, 0x1); // start H2C
 
-    // Wait for completion
-    wait_dma_done(bar);
-    bar.write64(DMA_CTRL, 0);
+  // Wait for completion
+  wait_dma_done(bar);
+  bar.write64(DMA_CTRL, 0);
 
-    // Stop sniffer
-    pcie_stop(bar);
+  // Stop sniffer
+  pcie_stop(bar);
 
-    // Find first MRd TX and first CplD RX in trace
-    uint32_t mrd_tx_time = 0, cpld_rx_time = 0;
-    int cnt = bar.read64(PCIE_ENTRY_COUNT);
+  // Parse trace to find MRd TX and CplD RX
+  int cnt = bar.read64(PCIE_ENTRY_COUNT);
+  printf("Captured %d TLP entries:\n\n", cnt);
+
+  uint32_t first_mrd_tx = 0, first_cpld_rx = 0;
+  
+  printf("  #  | Dir | Type | Time (ns)\n");
+  printf("-----+-----+------+-----------\n");
+
+  for (int j = 0; j < cnt && j < PCIE_DEPTH; j++) {
+    uint64_t b = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
+    uint64_t qw1 = bar.read64(b + 8);
+    uint64_t qw6 = bar.read64(b + 48);
     
-    for (int j = 0; j < cnt && j < PCIE_DEPTH; j++) {
-      uint64_t b = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
-      uint64_t qw1 = bar.read64(b + 8);
-      uint64_t qw6 = bar.read64(b + 48);
-      int fmt = (qw1 >> 61) & 7;
-      int type = (qw1 >> 56) & 0x1F;
-      int dir = qw6 & 1;  // 0=RX, 1=TX
-      uint32_t ns = ((qw6 >> 1) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
+    uint32_t dw0 = (qw1 >> 32) & 0xFFFFFFFF;
+    int fmt = (dw0 >> 29) & 7;
+    int type = (dw0 >> 24) & 0x1F;
+    int dir = qw6 & 1;  // 0=RX, 1=TX
+    uint32_t ns = ((qw6 >> 1) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
 
-      // MRd with 64-bit address: fmt=1 (3DW no data), type=0x00
-      if (type == 0x00 && (fmt == 1) && dir == 1 && mrd_tx_time == 0) {
-        mrd_tx_time = ns;
-      }
-      // CplD: type=0x0A
-      if (type == 0x0A && dir == 0 && cpld_rx_time == 0) {
-        cpld_rx_time = ns;
-      }
+    const char *type_str = "?";
+    if (type == 0x00 && fmt < 2) type_str = "MRd";
+    else if (type == 0x00 && fmt >= 2) type_str = "MWr";
+    else if (type == 0x0A) type_str = "CplD";
+
+    printf("%4d | %s  | %-4s | %9u\n", j, dir ? "TX" : "RX", type_str, ns);
+
+    // Find first MRd TX (FPGA reading from host)
+    if (type == 0x00 && fmt < 2 && dir == 1 && first_mrd_tx == 0) {
+      first_mrd_tx = ns;
     }
-
-    if (mrd_tx_time > 0 && cpld_rx_time > mrd_tx_time) {
-      latencies[sample] = cpld_rx_time - mrd_tx_time;
-      valid_samples++;
-    } else {
-      latencies[sample] = 0;
+    // Find first CplD RX after MRd TX (completion from host)
+    if (type == 0x0A && dir == 0 && first_mrd_tx > 0 && first_cpld_rx == 0) {
+      first_cpld_rx = ns;
     }
   }
 
-  // Print results
-  printf("Samples (MRd TX → CplD RX): ");
-  uint32_t sum = 0;
-  for (int i = 0; i < N; i++) {
-    printf("%u ", latencies[i]);
-    sum += latencies[i];
-  }
-  printf("ns\n");
-
-  if (valid_samples > 0) {
-    uint32_t avg = sum / valid_samples;
-    printf("\nAverage: %u ns (%u cycles @ 500MHz) [%d valid samples]\n", 
-           avg, avg / CLOCK_PERIOD_NS, valid_samples);
+  printf("\n");
+  if (first_mrd_tx > 0 && first_cpld_rx > first_mrd_tx) {
+    uint32_t latency = first_cpld_rx - first_mrd_tx;
+    printf("First MRd TX: %u ns\n", first_mrd_tx);
+    printf("First CplD RX: %u ns\n", first_cpld_rx);
+    printf("\n==> FPGA→Host→FPGA latency: %u ns (%u cycles @ 500MHz)\n", 
+           latency, latency / CLOCK_PERIOD_NS);
     printf("\nThis is the host memory read latency as seen by the FPGA DMA engine.\n");
+    printf("Compare to Host→FPGA→Host BAR read: ~850 ns (from dump_debug latency)\n");
   } else {
-    printf("\nNo valid samples - check sniffer capture\n");
+    printf("Could not find MRd TX → CplD RX pair in trace\n");
+    printf("first_mrd_tx=%u, first_cpld_rx=%u\n", first_mrd_tx, first_cpld_rx);
   }
 }
 
