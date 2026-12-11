@@ -13,6 +13,7 @@
 #include "pcie-util.h"
 #include "sim_protocol.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -424,177 +425,84 @@ void dump_all_status(PCIe::BAR &bar) {
 void measure_latency(PCIe::BAR &bar) {
   printf("=== Latency Measurement ===\n\n");
 
-  const int NUM_SAMPLES = 10;
+  const int N = 10;
 
-  // Measure BAR read latency (MRd -> CplD)
-  printf("1. BAR Read Latency (Host -> FPGA -> Host):\n");
-  printf("   Measures MRd to CplD turnaround in FPGA\n\n");
+  //--- 1. PCIe Read Latency (FPGA side: MRd -> CplD) ---
+  printf("1. PCIe Read (FPGA-side MRd -> CplD):\n");
+  uint32_t pcie_rd[N];
+  for (int i = 0; i < N; i++) {
+    pcie_clear(bar);
+    pcie_start(bar);
+    (void)bar.read64(0x1000);
+    pcie_stop(bar);
 
-  uint32_t read_latencies[NUM_SAMPLES];
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    clear_all_quiet(bar);
-    start_all_quiet(bar);
-    bar.read64(0x1000);  // Read from RAM
-    stop_all_quiet(bar);
-
-    // Find MRd and CplD in trace
-    uint32_t mrd_time = 0, cpld_time = 0;
-    uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
-    for (int j = 0; j < (int)entry_count && j < PCIE_DEPTH; j++) {
-      uint64_t base = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
-      uint64_t qw1 = bar.read64(base + 8);
-      uint64_t qw6 = bar.read64(base + 48);
-
-      uint32_t dw0 = (qw1 >> 32) & 0xFFFFFFFF;
-      int fmt = (dw0 >> 29) & 7;
-      int type = (dw0 >> 24) & 0x1F;
+    uint32_t mrd_t = 0, cpld_t = 0;
+    int cnt = bar.read64(PCIE_ENTRY_COUNT);
+    for (int j = 0; j < cnt && j < PCIE_DEPTH; j++) {
+      uint64_t b = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
+      uint64_t qw1 = bar.read64(b + 8);
+      uint64_t qw6 = bar.read64(b + 48);
+      int fmt = (qw1 >> 61) & 7;
+      int type = (qw1 >> 56) & 0x1F;
       int dir = qw6 & 1;
-      uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
-      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
-
-      if (type == 0x00 && (fmt == 0 || fmt == 1) && dir == 0) {
-        mrd_time = time_ns;  // MRd (RX)
-      } else if (type == 0x0A && dir == 1) {
-        cpld_time = time_ns;  // CplD (TX)
-      }
+      uint32_t ns = ((qw6 >> 1) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
+      if (type == 0x00 && fmt < 2 && dir == 0) mrd_t = ns;   // MRd RX
+      if (type == 0x0A && dir == 1) cpld_t = ns;              // CplD TX
     }
-    read_latencies[i] = (cpld_time > mrd_time) ? (cpld_time - mrd_time) : 0;
+    pcie_rd[i] = (cpld_t > mrd_t) ? cpld_t - mrd_t : 0;
   }
+  uint32_t sum1 = 0;
+  for (int i = 0; i < N; i++) { printf("%u ", pcie_rd[i]); sum1 += pcie_rd[i]; }
+  printf("ns  -> avg %u ns\n\n", sum1 / N);
 
-  uint32_t min_rd = read_latencies[0], max_rd = read_latencies[0], sum_rd = 0;
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    if (read_latencies[i] < min_rd) min_rd = read_latencies[i];
-    if (read_latencies[i] > max_rd) max_rd = read_latencies[i];
-    sum_rd += read_latencies[i];
+  //--- 2. PCIe Read Latency (Host side: wall clock) ---
+  printf("2. PCIe Read (Host round-trip):\n");
+  uint64_t host_rd[N];
+  for (int i = 0; i < N; i++) {
+    auto t0 = std::chrono::high_resolution_clock::now();
+    (void)bar.read64(0x1000);
+    auto t1 = std::chrono::high_resolution_clock::now();
+    host_rd[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
   }
-  printf("   Samples: ");
-  for (int i = 0; i < NUM_SAMPLES; i++) printf("%uns ", read_latencies[i]);
-  printf("\n");
-  printf("   Min: %uns, Max: %uns, Avg: %uns\n\n", min_rd, max_rd, sum_rd / NUM_SAMPLES);
+  uint64_t sum2 = 0;
+  for (int i = 0; i < N; i++) { printf("%lu ", host_rd[i]); sum2 += host_rd[i]; }
+  printf("ns  -> avg %lu ns\n\n", sum2 / N);
 
-  // Measure BAR write latency (MWr -> AXI B response)
-  printf("2. BAR Write Latency (MWr -> AXI completion):\n");
-  printf("   Measures PCIe MWr to AXI B channel response\n\n");
+  //--- 3. AXI Write Latency (W -> B) ---
+  printf("3. AXI Write (W -> B response):\n");
+  uint32_t axi_wr[N];
+  for (int i = 0; i < N; i++) {
+    // Clear and start only AXI slave sniffer
+    axi_clear(bar, AXI_SLV_BASE);
+    axi_start(bar, AXI_SLV_BASE);
+    bar.write64(0x1000, 0x12345678);
+    axi_stop(bar, AXI_SLV_BASE);
 
-  uint32_t write_latencies[NUM_SAMPLES];
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    clear_all_quiet(bar);
-    start_all_quiet(bar);
-    bar.write64(0x1000, 0xDEADBEEF);
-    stop_all_quiet(bar);
-
-    // Find MWr in PCIe trace
-    uint32_t mwr_time = 0;
-    uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
-    for (int j = 0; j < (int)entry_count && j < PCIE_DEPTH; j++) {
-      uint64_t base = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
-      uint64_t qw0 = bar.read64(base);
-      uint64_t qw1 = bar.read64(base + 8);
-      uint64_t qw6 = bar.read64(base + 48);
-
-      uint32_t dw0 = (qw1 >> 32) & 0xFFFFFFFF;
-      uint32_t dw1 = qw0 & 0xFFFFFFFF;
-      int fmt = (dw0 >> 29) & 7;
-      int type = (dw0 >> 24) & 0x1F;
-      uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
-      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
-
-      // MWr to RAM address (0x1000) - check address ends in 0x1000
-      if (type == 0x00 && (fmt == 2 || fmt == 3) && (dw1 & 0xFFFF) == 0x1000) {
-        mwr_time = time_ns;
-        break;
-      }
+    uint32_t w_t = 0, b_t = 0;
+    int cnt = bar.read64(AXI_SLV_BASE + 0x010);
+    for (int j = 0; j < cnt && j < AXI_SLV_DEPTH; j++) {
+      uint64_t b = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
+      uint32_t addr = bar.read64(b) & 0xFFFF;
+      uint32_t ns = (bar.read64(b + 16) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
+      uint64_t meta = bar.read64(b + 24);
+      int ch = (meta >> 9) & 1;
+      int ph = (meta >> 10) & 3;
+      // W phase to RAM (0x1xxx)
+      if (ch == 0 && ph == 1 && (addr & 0xF000) == 0x1000) w_t = ns;
+      // B phase after W found
+      if (ch == 0 && ph == 2 && w_t > 0 && b_t == 0) b_t = ns;
     }
-
-    // Find W phase to 0x1000 in AXI trace, then B response
-    uint32_t w_time = 0, b_time = 0;
-    uint64_t axi_count = bar.read64(AXI_SLV_BASE + 0x010);
-    for (int j = 0; j < (int)axi_count && j < AXI_SLV_DEPTH; j++) {
-      uint64_t base = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
-      uint64_t qw0 = bar.read64(base);       // address
-      uint64_t qw2 = bar.read64(base + 16);
-      uint64_t qw3 = bar.read64(base + 24);
-
-      int phase = (qw3 >> 10) & 3;
-      int ch = (qw3 >> 9) & 1;
-      uint32_t addr = qw0 & 0xFFFF;
-      uint32_t cycles = qw2 & 0xFFFFFFFF;
-      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
-
-      // W phase to 0x1000
-      if (ch == 0 && phase == 1 && (addr & 0xFFFF) == 0x1000) {
-        w_time = time_ns;
-      }
-      // B channel after W
-      if (ch == 0 && phase == 2 && w_time > 0 && time_ns > w_time) {
-        b_time = time_ns;
-        break;
-      }
-    }
-    write_latencies[i] = (b_time > w_time) ? (b_time - w_time) : 0;
+    axi_wr[i] = (b_t > w_t) ? b_t - w_t : 0;
   }
+  uint32_t sum3 = 0;
+  for (int i = 0; i < N; i++) { printf("%u ", axi_wr[i]); sum3 += axi_wr[i]; }
+  printf("ns  -> avg %u ns\n\n", sum3 / N);
 
-  uint32_t min_wr = write_latencies[0], max_wr = write_latencies[0], sum_wr = 0;
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    if (write_latencies[i] < min_wr) min_wr = write_latencies[i];
-    if (write_latencies[i] > max_wr) max_wr = write_latencies[i];
-    sum_wr += write_latencies[i];
-  }
-  printf("   Samples: ");
-  for (int i = 0; i < NUM_SAMPLES; i++) printf("%uns ", write_latencies[i]);
-  printf("\n");
-  printf("   Min: %uns, Max: %uns, Avg: %uns\n\n", min_wr, max_wr, sum_wr / NUM_SAMPLES);
-
-  // Measure AXI read latency (AR -> R)
-  printf("3. AXI Read Latency (AR -> R data):\n");
-  printf("   Internal AXI bus latency for RAM read\n\n");
-
-  uint32_t axi_rd_latencies[NUM_SAMPLES];
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    clear_all_quiet(bar);
-    start_all_quiet(bar);
-    bar.read64(0x1000);
-    stop_all_quiet(bar);
-
-    uint32_t ar_time = 0, r_time = 0;
-    uint64_t axi_count = bar.read64(AXI_SLV_BASE + 0x010);
-    for (int j = 0; j < (int)axi_count && j < AXI_SLV_DEPTH; j++) {
-      uint64_t base = AXI_SLV_BASE + 0x040 + j * AXI_SLV_ENTRY_SIZE;
-      uint64_t qw0 = bar.read64(base);       // address
-      uint64_t qw2 = bar.read64(base + 16);
-      uint64_t qw3 = bar.read64(base + 24);
-
-      int phase = (qw3 >> 10) & 3;
-      int ch = (qw3 >> 9) & 1;
-      uint32_t addr = qw0 & 0xFFFF;
-      uint32_t cycles = qw2 & 0xFFFFFFFF;
-      uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
-
-      // AR to 0x1000
-      if (ch == 1 && phase == 0 && (addr & 0xFFFF) == 0x1000) ar_time = time_ns;
-      // R data after AR
-      if (ch == 1 && phase == 2 && ar_time > 0) r_time = time_ns;
-      if (ch == 1 && phase == 2) r_time = time_ns;   // R data
-    }
-    axi_rd_latencies[i] = (r_time > ar_time) ? (r_time - ar_time) : 0;
-  }
-
-  uint32_t min_axi = axi_rd_latencies[0], max_axi = axi_rd_latencies[0], sum_axi = 0;
-  for (int i = 0; i < NUM_SAMPLES; i++) {
-    if (axi_rd_latencies[i] < min_axi) min_axi = axi_rd_latencies[i];
-    if (axi_rd_latencies[i] > max_axi) max_axi = axi_rd_latencies[i];
-    sum_axi += axi_rd_latencies[i];
-  }
-  printf("   Samples: ");
-  for (int i = 0; i < NUM_SAMPLES; i++) printf("%uns ", axi_rd_latencies[i]);
-  printf("\n");
-  printf("   Min: %uns, Max: %uns, Avg: %uns\n\n", min_axi, max_axi, sum_axi / NUM_SAMPLES);
-
-  // Summary
+  //--- Summary ---
   printf("=== Summary ===\n");
-  printf("  BAR Read (MRd->CplD):  %u ns avg (%u cycles)\n", sum_rd / NUM_SAMPLES, (sum_rd / NUM_SAMPLES) / CLOCK_PERIOD_NS);
-  printf("  BAR Write (MWr->B):    %u ns avg (%u cycles)\n", sum_wr / NUM_SAMPLES, (sum_wr / NUM_SAMPLES) / CLOCK_PERIOD_NS);
-  printf("  AXI Read (AR->R):      %u ns avg (%u cycles)\n", sum_axi / NUM_SAMPLES, (sum_axi / NUM_SAMPLES) / CLOCK_PERIOD_NS);
+  printf("  PCIe Read (FPGA MRd->CplD): %u ns (%u cycles)\n", sum1/N, (sum1/N)/CLOCK_PERIOD_NS);
+  printf("  PCIe Read (Host round-trip): %lu ns\n", sum2/N);
+  printf("  AXI Write (W->B):            %u ns (%u cycles)\n", sum3/N, (sum3/N)/CLOCK_PERIOD_NS);
 }
 
 void test_rw(PCIe::BAR &bar) {
