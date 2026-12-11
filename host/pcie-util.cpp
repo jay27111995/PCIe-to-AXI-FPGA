@@ -285,6 +285,12 @@ uint64_t PCIe::SimBAR::read64(uint64_t offset) {
   return resp.data;
 }
 
+// Helper to suppress warn_unused_result - GCC 13+ ignores (void) cast
+#define IGNORE_RESULT(x)   \
+  do {                     \
+    if (x) { /* unused */ } \
+  } while (0)
+
 void PCIe::SimBAR::reset() {
   if (!isConnected())
     return;
@@ -292,10 +298,10 @@ void PCIe::SimBAR::reset() {
   SimRequest req = {};
   req.cmd = SIM_CMD_RESET;
 
-  (void)write(mSocketFd, &req, sizeof(req));
+  IGNORE_RESULT(write(mSocketFd, &req, sizeof(req)));
 
   SimResponse resp;
-  (void)read(mSocketFd, &resp, sizeof(resp));
+  IGNORE_RESULT(read(mSocketFd, &resp, sizeof(resp)));
 }
 
 uint64_t PCIe::SimBAR::getStatus() {
@@ -305,10 +311,10 @@ uint64_t PCIe::SimBAR::getStatus() {
   SimRequest req = {};
   req.cmd = SIM_CMD_STATUS;
 
-  (void)write(mSocketFd, &req, sizeof(req));
+  IGNORE_RESULT(write(mSocketFd, &req, sizeof(req)));
 
   SimResponse resp;
-  (void)read(mSocketFd, &resp, sizeof(resp));
+  IGNORE_RESULT(read(mSocketFd, &resp, sizeof(resp)));
 
   return resp.data;
 }
@@ -320,10 +326,10 @@ void PCIe::SimBAR::shutdown() {
   SimRequest req = {};
   req.cmd = SIM_CMD_EXIT;
 
-  (void)write(mSocketFd, &req, sizeof(req));
+  IGNORE_RESULT(write(mSocketFd, &req, sizeof(req)));
 
   SimResponse resp;
-  (void)read(mSocketFd, &resp, sizeof(resp));
+  IGNORE_RESULT(read(mSocketFd, &resp, sizeof(resp)));
 
   disconnect();
 }
@@ -361,10 +367,10 @@ void PCIe::SimBAR::dmaUnmap(uint64_t iova) {
   req.offset = iova & 0xFFFFFFFF;
   req.reserved[0] = (iova >> 32) & 0xFFFFFFFF;
 
-  (void)write(mSocketFd, &req, sizeof(req));
+  IGNORE_RESULT(write(mSocketFd, &req, sizeof(req)));
 
   SimResponse resp;
-  (void)read(mSocketFd, &resp, sizeof(resp));
+  IGNORE_RESULT(read(mSocketFd, &resp, sizeof(resp)));
 }
 
 uint64_t PCIe::SimBAR::dmaRead(uint64_t iova) {
@@ -406,5 +412,5 @@ void PCIe::SimBAR::dmaWrite(uint64_t iova, uint64_t data) {
   }
 
   SimResponse resp;
-  (void)read(mSocketFd, &resp, sizeof(resp));
+  IGNORE_RESULT(read(mSocketFd, &resp, sizeof(resp)));
 }
