@@ -501,21 +501,7 @@ void measure_latency(PCIe::BAR &bar) {
   printf("\n3. FPGA→Host→FPGA: DMA read from host memory (MRd TX → CplD RX, from sniffer):\n");
   printf("   Flow: FPGA DMA sends MRd → Host memory → CplD back to FPGA\n");
   printf("   This measures host memory access latency as seen by FPGA\n");
-  
-  // Set up a small H2C DMA transfer and measure MRd TX to CplD RX
-  // We need DMA memory for this - check if we can get it
-  uint32_t dma_latency = 0;
-  int dma_valid = 0;
-  
-  // Try to do a DMA transfer and capture timing
-  // First check if DMA is idle
-  uint64_t dma_status = bar.read64(0x0008);  // DMA status register
-  if ((dma_status & 0x1) == 0) {  // Not busy
-    // We can't easily allocate DMA memory here, so just note this
-    printf("   (Requires DMA memory setup - run 'dma_test' for DMA measurements)\n");
-  } else {
-    printf("   DMA busy, skipping\n");
-  }
+  printf("   (Requires DMA memory setup - run 'dma_test latency' for this measurement)\n");
 
   //--- 4. FPGA-internal: AXI latencies (from test_rw trace) ---
   printf("\n4. FPGA-internal: AXI bus latencies (from 'dump_debug test_rw' trace):\n");

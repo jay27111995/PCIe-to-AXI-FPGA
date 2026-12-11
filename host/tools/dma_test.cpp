@@ -194,9 +194,123 @@ void usage(const char *prog) {
   printf("  all        Run all tests (default)\n");
   printf("  h2c        Host-to-Card DMA test\n");
   printf("  c2h        Card-to-Host DMA test\n");
+  printf("  latency    Measure FPGA→Host→FPGA DMA read latency\n");
   printf("  regs       Just test DMA register access\n");
   printf("\nDefault size: 64 bytes\n");
   printf("Example: %s sim all 256\n", prog);
+}
+
+//=============================================================================
+// PCIe Sniffer control (for latency measurement)
+//=============================================================================
+#define PCIE_BASE 0x2000
+#define PCIE_STATUS (PCIE_BASE + 0x000)
+#define PCIE_ENTRY_COUNT (PCIE_BASE + 0x010)
+#define PCIE_TRACE (PCIE_BASE + 0x100)
+#define PCIE_DEPTH 32
+#define PCIE_ENTRY_SIZE 64
+#define CLOCK_PERIOD_NS 2
+
+static void pcie_clear(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, 4); }
+static void pcie_start(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, 1); }
+static void pcie_stop(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, 2); }
+
+//=============================================================================
+// Latency Test: Measure FPGA→Host→FPGA DMA read latency
+//=============================================================================
+void test_latency(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf, uint64_t iova,
+                  uint32_t size) {
+  printf("\n=== FPGA→Host→FPGA DMA Latency Test ===\n");
+  printf("Measures: MRd TX → CplD RX (host memory read as seen by FPGA)\n");
+  printf("Size: %u bytes\n\n", size);
+
+  const int N = 10;
+  printf("Running %d H2C transfers and capturing sniffer timestamps...\n\n", N);
+
+  // Set up host memory with test pattern
+  for (uint32_t i = 0; i < size; i += 8) {
+    uint64_t pattern = 0x1122334455667788ULL;
+    if (simBar) {
+      simBar->dmaWrite(iova + i, pattern);
+    } else if (hostBuf) {
+      *((volatile uint64_t *)((uint8_t *)hostBuf + i)) = pattern;
+    }
+  }
+
+  uint32_t latencies[N];
+  int valid_samples = 0;
+
+  for (int sample = 0; sample < N; sample++) {
+    // Clear destination RAM
+    for (uint32_t i = 0; i < size && i < RAM_SIZE; i += 8) {
+      bar.write64(RAM_BASE + i, 0);
+    }
+
+    // Clear and start sniffer
+    pcie_clear(bar);
+    pcie_start(bar);
+
+    // Configure and start H2C DMA
+    bar.write64(DMA_HOST_ADDR, iova);
+    bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
+    bar.write64(DMA_LENGTH, size);
+    bar.write64(DMA_CTRL, 0x1); // start H2C
+
+    // Wait for completion
+    wait_dma_done(bar);
+    bar.write64(DMA_CTRL, 0);
+
+    // Stop sniffer
+    pcie_stop(bar);
+
+    // Find first MRd TX and first CplD RX in trace
+    uint32_t mrd_tx_time = 0, cpld_rx_time = 0;
+    int cnt = bar.read64(PCIE_ENTRY_COUNT);
+    
+    for (int j = 0; j < cnt && j < PCIE_DEPTH; j++) {
+      uint64_t b = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
+      uint64_t qw1 = bar.read64(b + 8);
+      uint64_t qw6 = bar.read64(b + 48);
+      int fmt = (qw1 >> 61) & 7;
+      int type = (qw1 >> 56) & 0x1F;
+      int dir = qw6 & 1;  // 0=RX, 1=TX
+      uint32_t ns = ((qw6 >> 1) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
+
+      // MRd with 64-bit address: fmt=1 (3DW no data), type=0x00
+      if (type == 0x00 && (fmt == 1) && dir == 1 && mrd_tx_time == 0) {
+        mrd_tx_time = ns;
+      }
+      // CplD: type=0x0A
+      if (type == 0x0A && dir == 0 && cpld_rx_time == 0) {
+        cpld_rx_time = ns;
+      }
+    }
+
+    if (mrd_tx_time > 0 && cpld_rx_time > mrd_tx_time) {
+      latencies[sample] = cpld_rx_time - mrd_tx_time;
+      valid_samples++;
+    } else {
+      latencies[sample] = 0;
+    }
+  }
+
+  // Print results
+  printf("Samples (MRd TX → CplD RX): ");
+  uint32_t sum = 0;
+  for (int i = 0; i < N; i++) {
+    printf("%u ", latencies[i]);
+    sum += latencies[i];
+  }
+  printf("ns\n");
+
+  if (valid_samples > 0) {
+    uint32_t avg = sum / valid_samples;
+    printf("\nAverage: %u ns (%u cycles @ 500MHz) [%d valid samples]\n", 
+           avg, avg / CLOCK_PERIOD_NS, valid_samples);
+    printf("\nThis is the host memory read latency as seen by the FPGA DMA engine.\n");
+  } else {
+    printf("\nNo valid samples - check sniffer capture\n");
+  }
 }
 
 //=============================================================================
@@ -286,6 +400,9 @@ int main(int argc, char *argv[]) {
     return test_h2c(bar, simBarRaw, hostDmaBuf, iova, size) ? 0 : 1;
   } else if (strcmp(cmd, "c2h") == 0) {
     return test_c2h(bar, simBarRaw, hostDmaBuf, iova, size) ? 0 : 1;
+  } else if (strcmp(cmd, "latency") == 0) {
+    test_latency(bar, simBarRaw, hostDmaBuf, iova, size);
+    return 0;
   } else if (strcmp(cmd, "all") == 0) {
     bool h2c_ok = test_h2c(bar, simBarRaw, hostDmaBuf, iova, size);
     bool c2h_ok = test_c2h(bar, simBarRaw, hostDmaBuf, iova, size);
