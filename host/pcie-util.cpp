@@ -1,9 +1,13 @@
 #include "pcie-util.h"
+#include "sim_protocol.h"
 #include <assert.h>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 void PCIe::Function::findIommuGroup() {
@@ -54,11 +58,11 @@ PCIe::Function::Function(const std::string &deviceStr) : mDeviceStr(deviceStr) {
 
 PCIe::Function::~Function() {}
 
-void* PCIe::Function::createDmaArea(uint64_t size, uint64_t iova) {
+void *PCIe::Function::createDmaArea(uint64_t size, uint64_t iova) {
   uint64_t page_size = sysconf(_SC_PAGESIZE);
   size = (size + page_size - 1) & ~(page_size - 1);
 
-  void* p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
   struct vfio_iommu_type1_dma_map dma_map = {.argsz = sizeof(dma_map)};
@@ -82,18 +86,18 @@ void PCIe::BaseAddressRegister::map() {
   struct vfio_region_info cfg_reg = {.argsz = sizeof(cfg_reg)};
   cfg_reg.index = VFIO_PCI_CONFIG_REGION_INDEX;
   ioctl(mFunc.mDeviceFd, VFIO_DEVICE_GET_REGION_INFO, &cfg_reg);
-  
+
   // Read current command register (offset 0x04)
   uint16_t cmd;
   if (pread(mFunc.mDeviceFd, &cmd, 2, cfg_reg.offset + 0x04) != 2) {
     perror("pread PCI command register");
   }
   // Set bit 1 (Memory Space) and bit 2 (Bus Master)
-  cmd |= 0x07;  // Enable I/O, Memory, and Bus Master
+  cmd |= 0x07; // Enable I/O, Memory, and Bus Master
   if (pwrite(mFunc.mDeviceFd, &cmd, 2, cfg_reg.offset + 0x04) != 2) {
     perror("pwrite PCI command register");
   }
-  
+
   printf("PCI Command register set to 0x%04x\n", cmd);
 
   struct vfio_region_info reg = {.argsz = sizeof(reg)};
@@ -123,4 +127,203 @@ uint32_t PCIe::BaseAddressRegister::read32(uint64_t offset) {
 uint64_t PCIe::BaseAddressRegister::read64(uint64_t offset) {
   assert(offset < (mSize - 7));
   return *reinterpret_cast<volatile uint64_t *>(mBase + offset);
+}
+
+//=============================================================================
+// Simulation backend implementation
+//=============================================================================
+
+bool PCIe::isSimulationMode(const std::string &deviceStr) {
+  return deviceStr == "sim" || deviceStr == "simulation";
+}
+
+PCIe::SimBAR::SimBAR(const std::string &socketPath) : mSocketPath(socketPath) {}
+
+PCIe::SimBAR::~SimBAR() { disconnect(); }
+
+bool PCIe::SimBAR::connect() {
+  if (mSocketFd >= 0)
+    return true; // Already connected
+
+  mSocketFd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (mSocketFd < 0) {
+    perror("SimBAR: socket");
+    return false;
+  }
+
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  strncpy(addr.sun_path, mSocketPath.c_str(), sizeof(addr.sun_path) - 1);
+
+  if (::connect(mSocketFd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    perror("SimBAR: connect");
+    close(mSocketFd);
+    mSocketFd = -1;
+    return false;
+  }
+
+  return true;
+}
+
+void PCIe::SimBAR::disconnect() {
+  if (mSocketFd >= 0) {
+    close(mSocketFd);
+    mSocketFd = -1;
+  }
+}
+
+void PCIe::SimBAR::write32(uint64_t offset, uint32_t value) {
+  if (!isConnected()) {
+    fprintf(stderr, "SimBAR: not connected\n");
+    return;
+  }
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_WRITE32;
+  req.offset = offset;
+  req.data = value;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: write32 send");
+    return;
+  }
+
+  SimResponse resp;
+  if (read(mSocketFd, &resp, sizeof(resp)) != sizeof(resp)) {
+    perror("SimBAR: write32 recv");
+    return;
+  }
+
+  if (resp.status != SIM_OK) {
+    fprintf(stderr, "SimBAR: write32 error: status=%d\n", resp.status);
+  }
+}
+
+void PCIe::SimBAR::write64(uint64_t offset, uint64_t value) {
+  if (!isConnected()) {
+    fprintf(stderr, "SimBAR: not connected\n");
+    return;
+  }
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_WRITE64;
+  req.offset = offset;
+  req.data = value;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: write64 send");
+    return;
+  }
+
+  SimResponse resp;
+  if (read(mSocketFd, &resp, sizeof(resp)) != sizeof(resp)) {
+    perror("SimBAR: write64 recv");
+    return;
+  }
+
+  if (resp.status != SIM_OK) {
+    fprintf(stderr, "SimBAR: write64 error: status=%d\n", resp.status);
+  }
+}
+
+uint32_t PCIe::SimBAR::read32(uint64_t offset) {
+  if (!isConnected()) {
+    fprintf(stderr, "SimBAR: not connected\n");
+    return 0xFFFFFFFF;
+  }
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_READ32;
+  req.offset = offset;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: read32 send");
+    return 0xFFFFFFFF;
+  }
+
+  SimResponse resp;
+  if (read(mSocketFd, &resp, sizeof(resp)) != sizeof(resp)) {
+    perror("SimBAR: read32 recv");
+    return 0xFFFFFFFF;
+  }
+
+  if (resp.status != SIM_OK) {
+    fprintf(stderr, "SimBAR: read32 error: status=%d\n", resp.status);
+    return 0xFFFFFFFF;
+  }
+
+  return (uint32_t)resp.data;
+}
+
+uint64_t PCIe::SimBAR::read64(uint64_t offset) {
+  if (!isConnected()) {
+    fprintf(stderr, "SimBAR: not connected\n");
+    return 0xFFFFFFFFFFFFFFFFULL;
+  }
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_READ64;
+  req.offset = offset;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: read64 send");
+    return 0xFFFFFFFFFFFFFFFFULL;
+  }
+
+  SimResponse resp;
+  if (read(mSocketFd, &resp, sizeof(resp)) != sizeof(resp)) {
+    perror("SimBAR: read64 recv");
+    return 0xFFFFFFFFFFFFFFFFULL;
+  }
+
+  if (resp.status != SIM_OK) {
+    fprintf(stderr, "SimBAR: read64 error: status=%d\n", resp.status);
+    return 0xFFFFFFFFFFFFFFFFULL;
+  }
+
+  return resp.data;
+}
+
+void PCIe::SimBAR::reset() {
+  if (!isConnected())
+    return;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_RESET;
+
+  write(mSocketFd, &req, sizeof(req));
+
+  SimResponse resp;
+  read(mSocketFd, &resp, sizeof(resp));
+}
+
+uint64_t PCIe::SimBAR::getStatus() {
+  if (!isConnected())
+    return 0;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_STATUS;
+
+  write(mSocketFd, &req, sizeof(req));
+
+  SimResponse resp;
+  read(mSocketFd, &resp, sizeof(resp));
+
+  return resp.data;
+}
+
+void PCIe::SimBAR::shutdown() {
+  if (!isConnected())
+    return;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_EXIT;
+
+  write(mSocketFd, &req, sizeof(req));
+
+  SimResponse resp;
+  read(mSocketFd, &resp, sizeof(resp));
+
+  disconnect();
 }

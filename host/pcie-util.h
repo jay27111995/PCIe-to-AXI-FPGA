@@ -42,4 +42,72 @@ private:
   int mMmuGroup = 0;
 };
 
+//=============================================================================
+// Simulation backend - talks to sim_server over Unix socket
+//=============================================================================
+
+class SimBAR {
+public:
+  SimBAR(const std::string& socketPath);
+  ~SimBAR();
+  
+  bool connect();
+  void disconnect();
+  bool isConnected() const { return mSocketFd >= 0; }
+  
+  void write32(uint64_t offset, uint32_t value);
+  void write64(uint64_t offset, uint64_t value);
+  uint32_t read32(uint64_t offset);
+  uint64_t read64(uint64_t offset);
+  
+  void reset();
+  uint64_t getStatus();  // Returns cycle count
+  void shutdown();       // Tell server to exit
+
+private:
+  std::string mSocketPath;
+  int mSocketFd = -1;
+};
+
+// Helper to check if running in simulation mode
+bool isSimulationMode(const std::string& deviceStr);
+
+//=============================================================================
+// BAR - Abstract interface that both BaseAddressRegister and SimBAR implement
+// This allows the same code to work with both real hardware and simulation
+//=============================================================================
+
+class BAR {
+public:
+  virtual ~BAR() = default;
+  virtual void write32(uint64_t offset, uint32_t value) = 0;
+  virtual void write64(uint64_t offset, uint64_t value) = 0;
+  virtual uint32_t read32(uint64_t offset) = 0;
+  virtual uint64_t read64(uint64_t offset) = 0;
+};
+
+// Wrapper to make BaseAddressRegister usable as BAR
+class HwBAR : public BAR {
+public:
+  HwBAR(BaseAddressRegister& bar) : mBar(bar) {}
+  void write32(uint64_t offset, uint32_t value) override { mBar.write32(offset, value); }
+  void write64(uint64_t offset, uint64_t value) override { mBar.write64(offset, value); }
+  uint32_t read32(uint64_t offset) override { return mBar.read32(offset); }
+  uint64_t read64(uint64_t offset) override { return mBar.read64(offset); }
+private:
+  BaseAddressRegister& mBar;
+};
+
+// Wrapper to make SimBAR usable as BAR
+class SimBARWrapper : public BAR {
+public:
+  SimBARWrapper(SimBAR& sim) : mSim(sim) {}
+  void write32(uint64_t offset, uint32_t value) override { mSim.write32(offset, value); }
+  void write64(uint64_t offset, uint64_t value) override { mSim.write64(offset, value); }
+  uint32_t read32(uint64_t offset) override { return mSim.read32(offset); }
+  uint64_t read64(uint64_t offset) override { return mSim.read64(offset); }
+private:
+  SimBAR& mSim;
+};
+
 } // namespace PCIe
