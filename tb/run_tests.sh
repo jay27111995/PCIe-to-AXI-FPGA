@@ -32,13 +32,12 @@ build_tests() {
         exit 1
     fi
     
-    # Clean and rebuild
-    rm -rf obj_dir
-    mkdir -p obj_dir
+    # Clean
+    rm -rf obj_dir test_regression test_benchmark
     
     # Build regression test
     echo "Building test_regression..."
-    verilator --cc --exe --build -j 0 \
+    verilator --cc --exe --build \
         -Wno-fatal -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-CASEINCOMPLETE -Wno-WIDTHEXPAND -Wno-UNOPTFLAT \
         --top-module top \
         -I../rtl \
@@ -53,12 +52,12 @@ build_tests() {
         test_regression.cpp \
         -CFLAGS "-std=c++17 -O2" \
         -o test_regression
-    cp obj_dir/test_regression .
+    mv obj_dir/test_regression .
     
     # Build benchmark
     echo "Building test_benchmark..."
     rm -rf obj_dir
-    verilator --cc --exe --build -j 0 \
+    verilator --cc --exe --build \
         -Wno-fatal -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-CASEINCOMPLETE -Wno-WIDTHEXPAND -Wno-UNOPTFLAT \
         --top-module top \
         -I../rtl \
@@ -73,7 +72,7 @@ build_tests() {
         test_benchmark.cpp \
         -CFLAGS "-std=c++17 -O2" \
         -o test_benchmark
-    cp obj_dir/test_benchmark .
+    mv obj_dir/test_benchmark .
     
     echo -e "${GREEN}Build complete${NC}"
 }
