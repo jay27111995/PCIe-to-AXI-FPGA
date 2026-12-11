@@ -132,6 +132,13 @@ $ sudo ./dump_debug 0000:b1:00.0 test_rw
 | DMA H2C transfer (64B) | Host→FPGA | ~11 μs |
 | DMA C2H transfer (256B) | FPGA→Host | ~1.5 μs |
 
+## TODO
+
+- [ ] **Fix bw_test PCIe hang** - Rapid BAR accesses cause link freeze. Likely RTL flow control or credit handling issue in pcie_axi_bridge.sv
+- [ ] **AXI sniffer in tight loops** - Sniffer doesn't capture reliably during rapid operations (works in test_rw, fails in latency loop)
+- [ ] **DMA interrupt support** - MSI-X infrastructure exists but not fully tested on hardware
+- [ ] **Larger DMA transfers** - Currently limited to 4KB RAM, could add scatter-gather for bigger transfers
+
 ## License
 
 MIT
