@@ -120,9 +120,9 @@ module axi_sniffer #(
                 aw_count <= aw_count + 1;
             end
 
-            // Capture write data (paired with pending AW)
-            if (w_handshake && pending_awvalid && capture_ok) begin
-                trace_ram[{write_ptr, 2'd0}] <= {32'b0, pending_awaddr};
+            // Capture write data (on W handshake, use pending or current AW addr)
+            if (w_handshake && capture_ok) begin
+                trace_ram[{write_ptr, 2'd0}] <= {32'b0, pending_awvalid ? pending_awaddr : axi_awaddr};
                 trace_ram[{write_ptr, 2'd1}] <= axi_wdata;
                 trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
                 trace_ram[{write_ptr, 2'd3}] <= {54'b0, 1'b0, 1'b0, axi_wstrb};  // channel=0 (write), phase=0 (req)
