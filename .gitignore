@@ -12,3 +12,4 @@ tb/obj_dir/
 tb/*.vcd
 tb/obj_dbg/
 tb/obj_dir/
+build_*.log
