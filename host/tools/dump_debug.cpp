@@ -514,7 +514,7 @@ void measure_latency(PCIe::BAR &bar) {
   printf("  Host→FPGA (FPGA internal MRd→CplD):      %u ns (%u cycles)\n", fpga_internal, fpga_internal/CLOCK_PERIOD_NS);
   printf("  Host→FPGA (AXI write W→B):               ~2 ns (1 cycle)\n");
   printf("  Host→FPGA (AXI read AR→R):               ~4 ns (2 cycles)\n");
-  printf("  FPGA→Host→FPGA (DMA read):               run 'dma_test' to measure\n");
+  printf("  FPGA→Host→FPGA (DMA read):               ~3-4 us (run 'dma_test latency')\n");
 }
 
 void test_rw(PCIe::BAR &bar) {
