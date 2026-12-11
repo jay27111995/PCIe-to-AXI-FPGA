@@ -309,6 +309,10 @@ int main(int argc, char *argv[]) {
   // Use a fixed IOVA that won't conflict with anything
   uint64_t iova = 0x100000000ULL; // 4GB mark
   void *host_buf = pf.createDmaArea(RAM_SIZE, iova);
+  if (!host_buf) {
+    fprintf(stderr, "ERROR: Failed to allocate DMA buffer\n");
+    return 1;
+  }
   printf("DMA buffer: vaddr=%p, iova=0x%lx, size=%d\n", host_buf, iova,
          RAM_SIZE);
 
@@ -339,19 +343,19 @@ int main(int argc, char *argv[]) {
       return 1;
     }
 
-    // BAR bandwidth
-    bar_bandwidth_test(bar, 10000);
+    // BAR bandwidth (reduced iterations to avoid PCIe flooding)
+    bar_bandwidth_test(bar, 1000);
 
-    // DMA bandwidth
-    bandwidth_test(bar, host_buf, iova, 256, 100, true);
-    bandwidth_test(bar, host_buf, iova, 256, 100, false);
+    // DMA bandwidth (reduced iterations)
+    bandwidth_test(bar, host_buf, iova, 256, 10, true);
+    bandwidth_test(bar, host_buf, iova, 256, 10, false);
 
-    // Larger transfers
-    bandwidth_test(bar, host_buf, iova, RAM_SIZE, 100, true);
-    bandwidth_test(bar, host_buf, iova, RAM_SIZE, 100, false);
+    // Larger transfers (reduced iterations)
+    bandwidth_test(bar, host_buf, iova, RAM_SIZE, 10, true);
+    bandwidth_test(bar, host_buf, iova, RAM_SIZE, 10, false);
 
-    // Latency
-    latency_test(bar, host_buf, iova, 100);
+    // Latency (reduced)
+    latency_test(bar, host_buf, iova, 10);
   } else {
     printf("Unknown command: %s\n", cmd);
     usage(argv[0]);

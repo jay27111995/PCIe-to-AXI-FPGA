@@ -105,6 +105,33 @@ $ sudo ./dump_debug 0000:b1:00.0 test_rw
 
 **MRd → CplD: 10ns latency** (5 cycles @ 500MHz)
 
+## Test Results
+
+### Simulation
+| Test Suite | Result |
+|------------|--------|
+| Integration tests (`tb/run.sh`) | 13/13 PASS |
+| Regression tests (`tb/run_tests.sh`) | 7/7 PASS |
+
+### Simulation Benchmarks (500 MHz)
+| Metric | Value |
+|--------|-------|
+| Read latency | 10 ns (5 cycles) |
+| Write latency | 24 ns (12 cycles) |
+| Read bandwidth | ~0.67 GB/s |
+| Write bandwidth | ~1.11 GB/s |
+
+### Hardware Measurements (Agilex 7 @ 500 MHz)
+| Measurement | Direction | Value |
+|-------------|-----------|-------|
+| BAR MMIO read (wall clock) | Host→FPGA→Host | ~850-900 ns |
+| FPGA internal (MRd→CplD) | Host→FPGA | 10 ns (5 cycles) |
+| AXI write (W→B) | Host→FPGA | ~2 ns (1 cycle) |
+| AXI read (AR→R) | Host→FPGA | ~4 ns (2 cycles) |
+| DMA read from host | FPGA→Host→FPGA | ~3-4 μs |
+| DMA H2C transfer (64B) | Host→FPGA | ~11 μs |
+| DMA C2H transfer (256B) | FPGA→Host | ~1.5 μs |
+
 ## License
 
 MIT
