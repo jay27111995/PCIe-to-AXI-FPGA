@@ -292,10 +292,10 @@ void PCIe::SimBAR::reset() {
   SimRequest req = {};
   req.cmd = SIM_CMD_RESET;
 
-  write(mSocketFd, &req, sizeof(req));
+  (void)write(mSocketFd, &req, sizeof(req));
 
   SimResponse resp;
-  read(mSocketFd, &resp, sizeof(resp));
+  (void)read(mSocketFd, &resp, sizeof(resp));
 }
 
 uint64_t PCIe::SimBAR::getStatus() {
@@ -305,10 +305,10 @@ uint64_t PCIe::SimBAR::getStatus() {
   SimRequest req = {};
   req.cmd = SIM_CMD_STATUS;
 
-  write(mSocketFd, &req, sizeof(req));
+  (void)write(mSocketFd, &req, sizeof(req));
 
   SimResponse resp;
-  read(mSocketFd, &resp, sizeof(resp));
+  (void)read(mSocketFd, &resp, sizeof(resp));
 
   return resp.data;
 }
@@ -320,10 +320,10 @@ void PCIe::SimBAR::shutdown() {
   SimRequest req = {};
   req.cmd = SIM_CMD_EXIT;
 
-  write(mSocketFd, &req, sizeof(req));
+  (void)write(mSocketFd, &req, sizeof(req));
 
   SimResponse resp;
-  read(mSocketFd, &resp, sizeof(resp));
+  (void)read(mSocketFd, &resp, sizeof(resp));
 
   disconnect();
 }
@@ -361,10 +361,10 @@ void PCIe::SimBAR::dmaUnmap(uint64_t iova) {
   req.offset = iova & 0xFFFFFFFF;
   req.reserved[0] = (iova >> 32) & 0xFFFFFFFF;
 
-  write(mSocketFd, &req, sizeof(req));
+  (void)write(mSocketFd, &req, sizeof(req));
 
   SimResponse resp;
-  read(mSocketFd, &resp, sizeof(resp));
+  (void)read(mSocketFd, &resp, sizeof(resp));
 }
 
 uint64_t PCIe::SimBAR::dmaRead(uint64_t iova) {
@@ -406,5 +406,5 @@ void PCIe::SimBAR::dmaWrite(uint64_t iova, uint64_t data) {
   }
 
   SimResponse resp;
-  read(mSocketFd, &resp, sizeof(resp));
+  (void)read(mSocketFd, &resp, sizeof(resp));
 }
