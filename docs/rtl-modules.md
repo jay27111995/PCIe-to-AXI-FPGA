@@ -78,31 +78,11 @@ Bidirectional DMA between local RAM and host memory.
 | 0x18   | local_addr | 32    | Local RAM address                        |
 | 0x20   | length     | 32    | Transfer size in bytes                   |
 
-**H2C (Host to Card) Flow:**
-```mermaid
-sequenceDiagram
-    Host->>DMA: Write descriptor + start
-    loop Each chunk
-        DMA->>Host: MRd TLP
-        Host->>DMA: CplD (data)
-        DMA->>RAM: Write data
-    end
-    DMA->>DMA: Set done_latch
-```
+**Transfer Flow:**
+- **H2C** (Host→Card): DMA issues MRd → receives CplD → writes to local RAM
+- **C2H** (Card→Host): DMA reads local RAM → issues MWr to host memory
 
-**C2H (Card to Host) Flow:**
-```mermaid
-sequenceDiagram
-    Host->>DMA: Write descriptor + start
-    loop Each chunk
-        DMA->>RAM: Read data
-        DMA->>Host: MWr TLP (data)
-    end
-    DMA->>DMA: Set done_latch
-```
-
-**Done Latch Fix:**
-The `done` flag is latched and only clears when host reads the status register. This fixes a race condition where `done` was only asserted for one cycle.
+**Done Latch:** The `done` flag is latched and only clears when host reads status. Fixes race condition where done was only asserted for one cycle.
 
 ## axi_ram.sv - Local SRAM
 
