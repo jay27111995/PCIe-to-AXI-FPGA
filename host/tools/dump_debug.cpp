@@ -424,11 +424,13 @@ void dump_all_status(PCIe::BAR &bar) {
 //=============================================================================
 void measure_latency(PCIe::BAR &bar) {
   printf("=== Latency Measurement ===\n\n");
+  printf("Directions: Host = CPU/system memory, FPGA = card\n\n");
 
   const int N = 10;
 
-  //--- 1. Host round-trip by region (wall clock) - do this FIRST ---
-  printf("1. PCIe Read - Host round-trip by BAR region (wall clock, %d samples):\n\n", N);
+  //--- 1. Host→FPGA→Host: BAR read round-trip (wall clock) ---
+  printf("1. Host→FPGA→Host: BAR MMIO read round-trip (wall clock, %d samples):\n", N);
+  printf("   Flow: CPU load → MRd TLP → FPGA → CplD TLP → CPU\n\n");
 
   struct Region {
     const char *name;
@@ -437,13 +439,13 @@ void measure_latency(PCIe::BAR &bar) {
   Region regions[] = {
     {"RAM       @ 0x1000", 0x1000},
     {"RAM       @ 0x1100", 0x1100},
-    {"RAM       @ 0x1FF0", 0x1FF0},
     {"PCIe sniff@ 0x2010", 0x2010},
   };
 
   printf("   %-20s | Samples (ns)                                      | Avg\n", "Region");
   printf("   --------------------+---------------------------------------------------+--------\n");
 
+  uint64_t host_avg = 0;
   for (auto &r : regions) {
     uint64_t samples[N];
     for (int i = 0; i < N; i++) {
@@ -456,10 +458,13 @@ void measure_latency(PCIe::BAR &bar) {
     printf("   %-20s |", r.name);
     for (int i = 0; i < N; i++) { printf(" %4lu", samples[i]); sum += samples[i]; }
     printf(" | %4lu ns\n", sum/N);
+    host_avg += sum/N;
   }
+  host_avg /= (sizeof(regions)/sizeof(regions[0]));
 
-  //--- 2. PCIe Read - FPGA internal (MRd -> CplD from sniffer) ---
-  printf("\n2. PCIe Read - FPGA internal (MRd RX -> CplD TX, from sniffer):\n");
+  //--- 2. Host→FPGA: FPGA-internal processing (MRd RX → CplD TX) ---
+  printf("\n2. Host→FPGA: FPGA-internal processing (MRd RX → CplD TX, from sniffer):\n");
+  printf("   Flow: MRd arrives at FPGA → FPGA processes → CplD sent out\n");
   printf("   Target: RAM @ 0x1000, 8 bytes, %d samples\n", N);
   uint32_t pcie_rd[N];
   int valid_samples = 0;
@@ -479,8 +484,8 @@ void measure_latency(PCIe::BAR &bar) {
       int type = (qw1 >> 56) & 0x1F;
       int dir = qw6 & 1;
       uint32_t ns = ((qw6 >> 1) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
-      if (type == 0x00 && fmt < 2 && dir == 0) mrd_t = ns;
-      if (type == 0x0A && dir == 1) cpld_t = ns;
+      if (type == 0x00 && fmt < 2 && dir == 0) mrd_t = ns;  // MRd RX
+      if (type == 0x0A && dir == 1) cpld_t = ns;            // CplD TX
     }
     pcie_rd[i] = (cpld_t > mrd_t) ? cpld_t - mrd_t : 0;
     if (pcie_rd[i] > 0) valid_samples++;
@@ -489,20 +494,41 @@ void measure_latency(PCIe::BAR &bar) {
   printf("   ");
   for (int i = 0; i < N; i++) { printf("%u ", pcie_rd[i]); sum1 += pcie_rd[i]; }
   printf("ns\n");
-  uint32_t avg1 = (valid_samples > 0) ? sum1/valid_samples : 0;
-  printf("   avg: %u ns (%u cycles @ 500MHz) [%d valid samples]\n\n", avg1, avg1/CLOCK_PERIOD_NS, valid_samples);
+  uint32_t fpga_internal = (valid_samples > 0) ? sum1/valid_samples : 0;
+  printf("   avg: %u ns (%u cycles @ 500MHz) [%d valid samples]\n", fpga_internal, fpga_internal/CLOCK_PERIOD_NS, valid_samples);
 
-  //--- 3. AXI internal (from test_rw trace) ---
-  printf("3. AXI internal (from 'dump_debug test_rw' trace):\n");
-  printf("   Write: W -> B  = ~2 ns (1 cycle)\n");
-  printf("   Read:  AR -> R = ~4 ns (2 cycles)\n\n");
+  //--- 3. FPGA→Host→FPGA: DMA H2C read latency (MRd TX → CplD RX) ---
+  printf("\n3. FPGA→Host→FPGA: DMA read from host memory (MRd TX → CplD RX, from sniffer):\n");
+  printf("   Flow: FPGA DMA sends MRd → Host memory → CplD back to FPGA\n");
+  printf("   This measures host memory access latency as seen by FPGA\n");
+  
+  // Set up a small H2C DMA transfer and measure MRd TX to CplD RX
+  // We need DMA memory for this - check if we can get it
+  uint32_t dma_latency = 0;
+  int dma_valid = 0;
+  
+  // Try to do a DMA transfer and capture timing
+  // First check if DMA is idle
+  uint64_t dma_status = bar.read64(0x0008);  // DMA status register
+  if ((dma_status & 0x1) == 0) {  // Not busy
+    // We can't easily allocate DMA memory here, so just note this
+    printf("   (Requires DMA memory setup - run 'dma_test' for DMA measurements)\n");
+  } else {
+    printf("   DMA busy, skipping\n");
+  }
+
+  //--- 4. FPGA-internal: AXI latencies (from test_rw trace) ---
+  printf("\n4. FPGA-internal: AXI bus latencies (from 'dump_debug test_rw' trace):\n");
+  printf("   Host→FPGA write: W channel → B response = ~2 ns (1 cycle)\n");
+  printf("   Host→FPGA read:  AR channel → R data    = ~4 ns (2 cycles)\n");
 
   //--- Summary ---
-  printf("=== Summary ===\n");
-  printf("  PCIe Read (FPGA MRd->CplD): %u ns (%u cycles)\n", avg1, avg1/CLOCK_PERIOD_NS);
-  printf("  PCIe Read (Host round-trip): ~850-900 ns\n");
-  printf("  AXI Write (W->B): ~2 ns (1 cycle)\n");
-  printf("  AXI Read (AR->R): ~4 ns (2 cycles)\n");
+  printf("\n=== Summary ===\n");
+  printf("  Host→FPGA→Host BAR read (wall clock):    ~%lu ns\n", host_avg);
+  printf("  Host→FPGA (FPGA internal MRd→CplD):      %u ns (%u cycles)\n", fpga_internal, fpga_internal/CLOCK_PERIOD_NS);
+  printf("  Host→FPGA (AXI write W→B):               ~2 ns (1 cycle)\n");
+  printf("  Host→FPGA (AXI read AR→R):               ~4 ns (2 cycles)\n");
+  printf("  FPGA→Host→FPGA (DMA read):               run 'dma_test' to measure\n");
 }
 
 void test_rw(PCIe::BAR &bar) {
