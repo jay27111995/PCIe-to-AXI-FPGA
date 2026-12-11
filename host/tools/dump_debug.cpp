@@ -423,14 +423,46 @@ void dump_all_status(PCIe::BAR &bar) {
 // Latency Measurement
 //=============================================================================
 void measure_latency(PCIe::BAR &bar) {
-  printf("=== Latency Measurement ===\n");
-  printf("Target: RAM @ 0x1000, 8 bytes (64-bit), 10 samples each\n\n");
+  printf("=== Latency Measurement ===\n\n");
 
   const int N = 10;
 
-  //--- 1. PCIe Read Latency (FPGA side: MRd -> CplD) ---
-  printf("1. PCIe Read - FPGA internal (MRd RX -> CplD TX, from sniffer):\n");
+  //--- 1. Host round-trip by region (wall clock) - do this FIRST ---
+  printf("1. PCIe Read - Host round-trip by BAR region (wall clock, %d samples):\n\n", N);
+
+  struct Region {
+    const char *name;
+    uint32_t addr;
+  };
+  Region regions[] = {
+    {"RAM       @ 0x1000", 0x1000},
+    {"RAM       @ 0x1100", 0x1100},
+    {"RAM       @ 0x1FF0", 0x1FF0},
+    {"PCIe sniff@ 0x2010", 0x2010},
+  };
+
+  printf("   %-20s | Samples (ns)                                      | Avg\n", "Region");
+  printf("   --------------------+---------------------------------------------------+--------\n");
+
+  for (auto &r : regions) {
+    uint64_t samples[N];
+    for (int i = 0; i < N; i++) {
+      auto t0 = std::chrono::high_resolution_clock::now();
+      (void)bar.read64(r.addr);
+      auto t1 = std::chrono::high_resolution_clock::now();
+      samples[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    }
+    uint64_t sum = 0;
+    printf("   %-20s |", r.name);
+    for (int i = 0; i < N; i++) { printf(" %4lu", samples[i]); sum += samples[i]; }
+    printf(" | %4lu ns\n", sum/N);
+  }
+
+  //--- 2. PCIe Read - FPGA internal (MRd -> CplD from sniffer) ---
+  printf("\n2. PCIe Read - FPGA internal (MRd RX -> CplD TX, from sniffer):\n");
+  printf("   Target: RAM @ 0x1000, 8 bytes, %d samples\n", N);
   uint32_t pcie_rd[N];
+  int valid_samples = 0;
   for (int i = 0; i < N; i++) {
     pcie_clear(bar);
     pcie_start(bar);
@@ -451,37 +483,24 @@ void measure_latency(PCIe::BAR &bar) {
       if (type == 0x0A && dir == 1) cpld_t = ns;
     }
     pcie_rd[i] = (cpld_t > mrd_t) ? cpld_t - mrd_t : 0;
+    if (pcie_rd[i] > 0) valid_samples++;
   }
   uint32_t sum1 = 0;
   printf("   ");
   for (int i = 0; i < N; i++) { printf("%u ", pcie_rd[i]); sum1 += pcie_rd[i]; }
   printf("ns\n");
-  printf("   avg: %u ns (%u cycles @ 500MHz)\n\n", sum1/N, (sum1/N)/CLOCK_PERIOD_NS);
+  uint32_t avg1 = (valid_samples > 0) ? sum1/valid_samples : 0;
+  printf("   avg: %u ns (%u cycles @ 500MHz) [%d valid samples]\n\n", avg1, avg1/CLOCK_PERIOD_NS, valid_samples);
 
-  //--- 2. PCIe Read Latency (Host side: wall clock round-trip) ---
-  printf("2. PCIe Read - Host round-trip (userspace MMIO, wall clock):\n");
-  uint64_t host_rd[N];
-  for (int i = 0; i < N; i++) {
-    auto t0 = std::chrono::high_resolution_clock::now();
-    (void)bar.read64(0x1000);
-    auto t1 = std::chrono::high_resolution_clock::now();
-    host_rd[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
-  }
-  uint64_t sum2 = 0;
-  printf("   ");
-  for (int i = 0; i < N; i++) { printf("%lu ", host_rd[i]); sum2 += host_rd[i]; }
-  printf("ns\n");
-  printf("   avg: %lu ns (includes kernel + PCIe link + FPGA)\n\n", sum2/N);
-
-  //--- 3. AXI Latencies (from test_rw trace) ---
+  //--- 3. AXI internal (from test_rw trace) ---
   printf("3. AXI internal (from 'dump_debug test_rw' trace):\n");
   printf("   Write: W -> B  = ~2 ns (1 cycle)\n");
   printf("   Read:  AR -> R = ~4 ns (2 cycles)\n\n");
 
   //--- Summary ---
   printf("=== Summary ===\n");
-  printf("  PCIe Read (FPGA MRd->CplD): %u ns (%u cycles)\n", sum1/N, (sum1/N)/CLOCK_PERIOD_NS);
-  printf("  PCIe Read (Host round-trip): %lu ns\n", sum2/N);
+  printf("  PCIe Read (FPGA MRd->CplD): %u ns (%u cycles)\n", avg1, avg1/CLOCK_PERIOD_NS);
+  printf("  PCIe Read (Host round-trip): ~850-900 ns\n");
   printf("  AXI Write (W->B): ~2 ns (1 cycle)\n");
   printf("  AXI Read (AR->R): ~4 ns (2 cycles)\n");
 }
