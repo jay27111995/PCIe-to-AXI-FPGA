@@ -173,10 +173,11 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
       (count > 0 && (uint64_t)count < entry_count) ? count : entry_count;
 
   printf("\n=== PCIe Trace (%d entries) ===\n", to_dump);
-  printf("  #  | Dir | Time (ns) | Type | Len | Details\n");
-  printf("-----+-----+-----------+------+-----+--------------------------------"
-         "------------------\n");
+  printf("  #  | Dir | Time (ns) |  Delta | Type | Len | Details\n");
+  printf("-----+-----+-----------+--------+------+-----+--------------------------------"
+         "------------\n");
 
+  uint32_t first_time_ns = 0;
   for (int i = 0; i < to_dump && i < PCIE_DEPTH; i++) {
     uint64_t base = PCIE_TRACE + i * PCIE_ENTRY_SIZE;
     uint64_t qw0 = bar.read64(base);      // hdr[63:0]  - DW2, DW1
@@ -188,6 +189,9 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
     int dir = qw6 & 1;
     uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
+
+    if (i == 0) first_time_ns = time_ns;
+    uint32_t delta_ns = time_ns - first_time_ns;
 
     // R-Tile header layout (128 bits):
     //   qw1[63:32] = DW0: fmt[31:29], type[28:24], tc[22:20], attr[18],
@@ -242,12 +246,12 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
                dw3_or_1, dw2, dw1);
     }
 
-    printf("%4d | %s  | %9u | %-4s | %3d | %s\n", i, dir ? "TX" : "RX", time_ns,
-           tlp_type_name(fmt, type), length, details);
+    printf("%4d | %s  | %9u | %+6d | %-4s | %3d | %s\n", i, dir ? "TX" : "RX", time_ns,
+           delta_ns, tlp_type_name(fmt, type), length, details);
 
     // Show data payload for packets with data (MWr, CplD)
     if (has_data && (qw2 != 0 || qw3 != 0)) {
-      printf("     |     |           |      |     | data: %016lx", qw2);
+      printf("     |     |           |        |      |     | data: %016lx", qw2);
       if (length > 2)
         printf(" %016lx", qw3);
       printf("\n");
@@ -307,12 +311,13 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
       (count > 0 && (uint64_t)count < entry_count) ? count : entry_count;
 
   printf("\n=== %s Trace (%d entries) ===\n", name, to_dump);
-  printf("  #  | Ch  | Phase | Time (ns) |   Address  | Data               | "
+  printf("  #  | Ch  | Phase | Time (ns) |  Delta |   Address  | Data               | "
          "Resp\n");
-  printf("-----+-----+-------+-----------+------------+--------------------+---"
+  printf("-----+-----+-------+-----------+--------+------------+--------------------+---"
          "---\n");
 
   uint32_t trace_base = base + 0x040;
+  uint32_t first_time_ns = 0;
 
   for (int i = 0; i < to_dump && i < depth; i++) {
     uint64_t addr_base = trace_base + i * entry_size;
@@ -324,6 +329,10 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
     uint32_t addr = qw0 & 0xFFFFFFFF;
     uint32_t cycles = qw2 & 0xFFFFFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
+
+    if (i == 0) first_time_ns = time_ns;
+    uint32_t delta_ns = time_ns - first_time_ns;
+
     int ch = (qw3 >> 9) & 1;     // channel: 0=write, 1=read
     int phase = (qw3 >> 10) & 3; // phase: 0=addr, 1=data, 2=resp
     int resp = qw3 & 3;          // AXI response code (for phase=2)
@@ -350,8 +359,8 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
       snprintf(resp_str, sizeof(resp_str), "%s", axi_resp_name(resp));
     }
 
-    printf("%4d | %s | %s | %9u | 0x%08x | 0x%016lx | %s\n", i, ch_str,
-           phase_str, time_ns, addr, qw1, resp_str);
+    printf("%4d | %s | %s | %9u | %+6d | 0x%08x | 0x%016lx | %s\n", i, ch_str,
+           phase_str, time_ns, delta_ns, addr, qw1, resp_str);
   }
 }
 
