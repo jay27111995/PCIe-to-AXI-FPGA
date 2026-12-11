@@ -29,55 +29,51 @@ build_tests() {
     # Check for Verilator
     if ! command -v verilator &> /dev/null; then
         echo "Error: verilator not found. Please load Verilator module."
-        echo "  module load verilator/5.024"
         exit 1
     fi
     
-    # Build directory
+    # Clean and rebuild
+    rm -rf obj_dir
     mkdir -p obj_dir
-    
-    # Compile RTL (if not already done)
-    if [ ! -f obj_dir/Vtop__ALL.a ] || [ ../rtl/top.sv -nt obj_dir/Vtop__ALL.a ]; then
-        echo "Compiling RTL..."
-        verilator --cc --exe --build -j 0 \
-            -Wno-fatal \
-            --top-module top \
-            -I../rtl \
-            ../rtl/top.sv \
-            ../rtl/pcie_axi_bridge.sv \
-            ../rtl/dma_engine.sv \
-            ../rtl/axi_ram.sv \
-            ../rtl/pcie_sniffer.sv \
-            ../rtl/axi_sniffer.sv \
-            ../rtl/rtile_crdt.sv \
-            ../rtl/rtile_pkg.sv \
-            --Mdir obj_dir \
-            -CFLAGS "-I.. -std=c++17" \
-            dummy.cpp 2>/dev/null || true
-    fi
     
     # Build regression test
     echo "Building test_regression..."
-    VERILATOR_ROOT=$(verilator --getenv VERILATOR_ROOT)
-    g++ -std=c++17 -O2 -I. -Iobj_dir \
-        -I${VERILATOR_ROOT}/include \
+    verilator --cc --exe --build -j 0 \
+        -Wno-fatal -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-CASEINCOMPLETE -Wno-WIDTHEXPAND -Wno-UNOPTFLAT \
+        --top-module top \
+        -I../rtl \
+        ../rtl/rtile_pkg.sv \
+        ../rtl/rtile_crdt.sv \
+        ../rtl/axi_ram.sv \
+        ../rtl/dma_engine.sv \
+        ../rtl/pcie_axi_bridge.sv \
+        ../rtl/top.sv \
+        ../rtl/pcie_sniffer.sv \
+        ../rtl/axi_sniffer.sv \
         test_regression.cpp \
-        obj_dir/Vtop__ALL.a \
-        ${VERILATOR_ROOT}/include/verilated.cpp \
-        ${VERILATOR_ROOT}/include/verilated_threads.cpp \
-        -pthread \
+        -CFLAGS "-std=c++17 -O2" \
         -o test_regression
+    cp obj_dir/test_regression .
     
     # Build benchmark
     echo "Building test_benchmark..."
-    g++ -std=c++17 -O2 -I. -Iobj_dir \
-        -I${VERILATOR_ROOT}/include \
+    rm -rf obj_dir
+    verilator --cc --exe --build -j 0 \
+        -Wno-fatal -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-CASEINCOMPLETE -Wno-WIDTHEXPAND -Wno-UNOPTFLAT \
+        --top-module top \
+        -I../rtl \
+        ../rtl/rtile_pkg.sv \
+        ../rtl/rtile_crdt.sv \
+        ../rtl/axi_ram.sv \
+        ../rtl/dma_engine.sv \
+        ../rtl/pcie_axi_bridge.sv \
+        ../rtl/top.sv \
+        ../rtl/pcie_sniffer.sv \
+        ../rtl/axi_sniffer.sv \
         test_benchmark.cpp \
-        obj_dir/Vtop__ALL.a \
-        ${VERILATOR_ROOT}/include/verilated.cpp \
-        ${VERILATOR_ROOT}/include/verilated_threads.cpp \
-        -pthread \
+        -CFLAGS "-std=c++17 -O2" \
         -o test_benchmark
+    cp obj_dir/test_benchmark .
     
     echo -e "${GREEN}Build complete${NC}"
 }
