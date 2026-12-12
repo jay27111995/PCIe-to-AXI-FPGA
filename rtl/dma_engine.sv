@@ -674,26 +674,37 @@ module dma_c2h (
                 end
 
                 WR_ADDR: begin
-                    // Assert AW and W together (bridge expects both simultaneously)
+                    // Assert AW and W together for maximum compatibility
                     m_host_awaddr <= cur_host;
                     m_host_awlen <= 0;  // Single beat (bridge doesn't support burst)
                     m_host_awvalid <= 1;
                     m_host_wdata <= data_buf[buf_rd_ptr];
                     m_host_wvalid <= 1;
                     m_host_wlast <= 1;
+                    state <= WR_DATA;
+                end
+
+                WR_DATA: begin
+                    // Handle AW and W channels (can complete in any order)
+                    if (m_host_awvalid && m_host_awready)
+                        m_host_awvalid <= 0;
+                    if (m_host_wvalid && m_host_wready) begin
+                        m_host_wvalid <= 0;
+                        m_host_wlast <= 0;
+                    end
                     
-                    if (m_host_awvalid && m_host_awready && m_host_wvalid && m_host_wready) begin
+                    // Both channels done - wait for B response
+                    if (!m_host_awvalid && !m_host_wvalid) begin
+                        m_host_bready <= 1;
+                        state <= WR_RESP;
+                    end else if ((m_host_awvalid && m_host_awready) && (m_host_wvalid && m_host_wready)) begin
+                        // Both accepted in same cycle - go directly to WR_RESP
                         m_host_awvalid <= 0;
                         m_host_wvalid <= 0;
                         m_host_wlast <= 0;
                         m_host_bready <= 1;
                         state <= WR_RESP;
                     end
-                end
-
-                WR_DATA: begin
-                    // Unused now - kept for compatibility
-                    state <= WR_RESP;
                 end
 
                 WR_RESP: begin
