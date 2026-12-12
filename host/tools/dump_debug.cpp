@@ -312,9 +312,9 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
       (count > 0 && (uint64_t)count < entry_count) ? count : entry_count;
 
   printf("\n=== %s Trace (%d entries) ===\n", name, to_dump);
-  printf("  #  | Ch  | Phase | Time (ns) |  Delta |   Address  | Data               | "
+  printf("  #  | Ch  | Phase | Time (ns) |  Delta |   Address  | Len | Beat | Data               | Last | "
          "Resp\n");
-  printf("-----+-----+-------+-----------+--------+------------+--------------------+---"
+  printf("-----+-----+-------+-----------+--------+------------+-----+------+--------------------+------+---"
          "---\n");
 
   uint32_t trace_base = base + 0x040;
@@ -322,21 +322,24 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
 
   for (int i = 0; i < to_dump && i < depth; i++) {
     uint64_t addr_base = trace_base + i * entry_size;
-    uint64_t qw0 = bar.read64(addr_base);      // addr
+    uint64_t qw0 = bar.read64(addr_base);      // {24'b0, len[7:0], addr[31:0]}
     uint64_t qw1 = bar.read64(addr_base + 8);  // data
-    uint64_t qw2 = bar.read64(addr_base + 16); // timestamp (cycles)
-    uint64_t qw3 = bar.read64(addr_base + 24); // meta
+    uint64_t qw2 = bar.read64(addr_base + 16); // {beat_num[15:0], timestamp[31:0], 16'b0}
+    uint64_t qw3 = bar.read64(addr_base + 24); // {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
 
     uint32_t addr = qw0 & 0xFFFFFFFF;
-    uint32_t cycles = qw2 & 0xFFFFFFFF;
+    uint8_t len = (qw0 >> 32) & 0xFF;          // Burst length - 1
+    uint32_t cycles = (qw2 >> 16) & 0xFFFFFFFF;
+    uint16_t beat_num = (qw2 >> 48) & 0xFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
     if (i == 0) first_time_ns = time_ns;
     uint32_t delta_ns = time_ns - first_time_ns;
 
-    int ch = (qw3 >> 9) & 1;     // channel: 0=write, 1=read
-    int phase = (qw3 >> 10) & 3; // phase: 0=addr, 1=data, 2=resp
-    int resp = qw3 & 3;          // AXI response code (for phase=2)
+    int resp_or_strb = qw3 & 0xFF;             // strb (for W) or resp (for B/R)
+    int phase = (qw3 >> 8) & 0x3;              // phase: 0=addr, 1=data, 2=resp
+    int ch = (qw3 >> 10) & 1;                  // channel: 0=write, 1=read
+    int last = (qw3 >> 11) & 1;                // wlast/rlast
 
     const char *phase_str;
     const char *ch_str = ch ? "AR/R" : "AW/W";
@@ -345,7 +348,7 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
       phase_str = ch ? " AR " : " AW ";
       break;
     case 1:
-      phase_str = ch ? " R  " : " W  ";
+      phase_str = ch ? "Rdat" : " W  ";
       break;
     case 2:
       phase_str = ch ? "Rdat" : " B  ";
@@ -357,11 +360,15 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
 
     char resp_str[16] = "-";
     if (phase == 2) {
-      snprintf(resp_str, sizeof(resp_str), "%s", axi_resp_name(resp));
+      snprintf(resp_str, sizeof(resp_str), "%s", axi_resp_name(resp_or_strb & 0x3));
+    } else if (phase == 1 && !ch) {
+      // Write data - show strobe
+      snprintf(resp_str, sizeof(resp_str), "strb=%02x", resp_or_strb);
     }
 
-    printf("%4d | %s | %s | %9u | %+6d | 0x%08x | 0x%016lx | %s\n", i, ch_str,
-           phase_str, time_ns, delta_ns, addr, qw1, resp_str);
+    printf("%4d | %s | %s | %9u | %+6d | 0x%08x | %3d | %4d | 0x%016lx | %s | %s\n", 
+           i, ch_str, phase_str, time_ns, delta_ns, addr, len + 1, beat_num, qw1, 
+           last ? "Y" : "-", resp_str);
   }
 }
 

@@ -12,7 +12,8 @@ std::map<uint64_t, uint64_t> host_mem;
 
 struct PendingCpl {
   uint8_t tag;
-  uint64_t data;
+  uint16_t length_dw;    // Length in DWs
+  uint64_t data[4];      // Up to 4 QWs (8 DW = 32 bytes)
 };
 std::vector<PendingCpl> pending_cpls;
 
@@ -25,34 +26,51 @@ void tick() {
   trace->dump(cycle * 10 + 5);
   cycle++;
 
-  // Handle DMA TLP requests
+  // Handle DMA TLP requests (now supports multi-beat)
   if (dut->tx_st_hvalid && dut->tx_st_sop) {
     uint32_t dw0 = dut->tx_st_hdr[3];
     uint8_t fmt = (dw0 >> 29) & 0x7;
     uint8_t type = (dw0 >> 24) & 0x1F;
+    uint16_t length_dw = dw0 & 0x3FF;  // Length in DWs
+    int num_qws = (length_dw + 1) / 2; // Number of 64-bit words
 
-    if (fmt == 0b001 && type == 0b00000) { // MRd64
+    if (fmt == 0b001 && type == 0b00000) { // MRd64 (variable length)
       uint8_t tag = (dut->tx_st_hdr[2] >> 8) & 0xFF;
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
-      pending_cpls.push_back({tag, host_mem[addr]});
-    } else if (fmt == 0b011 && type == 0b00000) { // MWr64
+      // Queue multiple QWs for multi-beat read
+      PendingCpl cpl;
+      cpl.tag = tag;
+      cpl.length_dw = length_dw;
+      for (int i = 0; i < num_qws && i < 4; i++) {
+        cpl.data[i] = host_mem[addr + i * 8];
+      }
+      pending_cpls.push_back(cpl);
+    } else if (fmt == 0b011 && type == 0b00000) { // MWr64 (variable length)
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
-      uint64_t data = ((uint64_t)dut->tx_st_data[1] << 32) | dut->tx_st_data[0];
-      host_mem[addr] = data;
+      // Write multiple QWs from tx_st_data
+      for (int i = 0; i < num_qws && i < 4; i++) {
+        uint64_t data = ((uint64_t)dut->tx_st_data[i*2 + 1] << 32) | dut->tx_st_data[i*2];
+        host_mem[addr + i * 8] = data;
+      }
     }
   }
 
   // Send completions only when bridge is ready to accept
   if (!pending_cpls.empty() && dut->rx_st_ready) {
     auto &cpl = pending_cpls[0];
-    dut->rx_st_hdr[3] = (0b010 << 29) | (0b01010 << 24) | 2;
-    dut->rx_st_hdr[2] = (0x0100 << 16) | 8;
-    dut->rx_st_hdr[1] = (0x0100 << 16) | (cpl.tag << 8);
-    dut->rx_st_hdr[0] = 0;
-    dut->rx_st_data[0] = cpl.data & 0xFFFFFFFF;
-    dut->rx_st_data[1] = (cpl.data >> 32) & 0xFFFFFFFF;
+    int byte_count = cpl.length_dw * 4;
+    // CplD header: Fmt=010, Type=01010, Length=length_dw
+    dut->rx_st_hdr[3] = (0b010 << 29) | (0b01010 << 24) | cpl.length_dw;
+    dut->rx_st_hdr[2] = (0x0100 << 16) | byte_count;  // Completer ID, byte count
+    dut->rx_st_hdr[1] = (0x0100 << 16) | (cpl.tag << 8);  // Requester ID, tag
+    dut->rx_st_hdr[0] = 0;  // Lower addr
+    // Pack data QWs into rx_st_data (256 bits = 4 QWs)
+    for (int i = 0; i < 4; i++) {
+      dut->rx_st_data[i*2] = cpl.data[i] & 0xFFFFFFFF;
+      dut->rx_st_data[i*2 + 1] = (cpl.data[i] >> 32) & 0xFFFFFFFF;
+    }
     dut->rx_st_sop = 1;
     dut->rx_st_eop = 1;
     dut->rx_st_hvalid = 1;
