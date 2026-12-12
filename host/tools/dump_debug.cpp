@@ -175,7 +175,8 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
 
   printf("\n=== PCIe Trace (%d entries) ===\n", to_dump);
   printf("  #  | Dir | Time (ns) |  Delta | Type | Len | Details\n");
-  printf("-----+-----+-----------+--------+------+-----+--------------------------------"
+  printf("-----+-----+-----------+--------+------+-----+-----------------------"
+         "---------"
          "------------\n");
 
   uint32_t first_time_ns = 0;
@@ -185,13 +186,16 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
     uint64_t qw1 = bar.read64(base + 8);  // hdr[127:64] - DW0, DW3
     uint64_t qw2 = bar.read64(base + 16); // data[63:0]
     uint64_t qw3 = bar.read64(base + 24); // data[127:64]
+    uint64_t qw4 = bar.read64(base + 32); // data[191:128]
+    uint64_t qw5 = bar.read64(base + 40); // data[255:192]
     uint64_t qw6 = bar.read64(base + 48); // timestamp + dir
 
     int dir = qw6 & 1;
     uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
-    if (i == 0) first_time_ns = time_ns;
+    if (i == 0)
+      first_time_ns = time_ns;
     uint32_t delta_ns = time_ns - first_time_ns;
 
     // R-Tile header layout (128 bits):
@@ -209,7 +213,7 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
     int type = (dw0 >> 24) & 0x1F;
     int length = dw0 & 0x3FF;
     if (length == 0)
-      length = 1024; // Length 0 means 1024 DW
+      length = 1024;            // Length 0 means 1024 DW
     bool has_data = (fmt >= 2); // fmt[1] = data present
 
     char details[256] = "";
@@ -247,14 +251,21 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
                dw3_or_1, dw2, dw1);
     }
 
-    printf("%4d | %s  | %9u | %+6d | %-4s | %3d | %s\n", i, dir ? "TX" : "RX", time_ns,
-           delta_ns, tlp_type_name(fmt, type), length, details);
+    printf("%4d | %s  | %9u | %+6d | %-4s | %3d | %s\n", i, dir ? "TX" : "RX",
+           time_ns, delta_ns, tlp_type_name(fmt, type), length, details);
 
     // Show data payload for packets with data (MWr, CplD)
-    if (has_data && (qw2 != 0 || qw3 != 0)) {
-      printf("     |     |           |        |      |     | data: %016lx", qw2);
+    if (has_data && (qw2 != 0 || qw3 != 0 || qw4 != 0 || qw5 != 0)) {
+      printf("     |     |           |        |      |     | data:");
+      printf(" %016lx", qw2);
       if (length > 2)
         printf(" %016lx", qw3);
+      if (length > 4)
+        printf("\n     |     |           |        |      |     |      ");
+      if (length > 4)
+        printf(" %016lx", qw4);
+      if (length > 6)
+        printf(" %016lx", qw5);
       printf("\n");
     }
   }
@@ -312,9 +323,11 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
       (count > 0 && (uint64_t)count < entry_count) ? count : entry_count;
 
   printf("\n=== %s Trace (%d entries) ===\n", name, to_dump);
-  printf("  #  | Ch  | Phase | Time (ns) |  Delta |   Address  | Len | Beat | Data               | Last | "
+  printf("  #  | Ch  | Phase | Time (ns) |  Delta |   Address  | Len | Beat | "
+         "Data               | Last | "
          "Resp\n");
-  printf("-----+-----+-------+-----------+--------+------------+-----+------+--------------------+------+---"
+  printf("-----+-----+-------+-----------+--------+------------+-----+------+--"
+         "------------------+------+---"
          "---\n");
 
   uint32_t trace_base = base + 0x040;
@@ -322,24 +335,27 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
 
   for (int i = 0; i < to_dump && i < depth; i++) {
     uint64_t addr_base = trace_base + i * entry_size;
-    uint64_t qw0 = bar.read64(addr_base);      // {24'b0, len[7:0], addr[31:0]}
-    uint64_t qw1 = bar.read64(addr_base + 8);  // data
-    uint64_t qw2 = bar.read64(addr_base + 16); // {beat_num[15:0], timestamp[31:0], 16'b0}
-    uint64_t qw3 = bar.read64(addr_base + 24); // {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
+    uint64_t qw0 = bar.read64(addr_base);     // {24'b0, len[7:0], addr[31:0]}
+    uint64_t qw1 = bar.read64(addr_base + 8); // data
+    uint64_t qw2 =
+        bar.read64(addr_base + 16); // {beat_num[15:0], timestamp[31:0], 16'b0}
+    uint64_t qw3 = bar.read64(
+        addr_base + 24); // {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
 
     uint32_t addr = qw0 & 0xFFFFFFFF;
-    uint8_t len = (qw0 >> 32) & 0xFF;          // Burst length - 1
+    uint8_t len = (qw0 >> 32) & 0xFF; // Burst length - 1
     uint32_t cycles = (qw2 >> 16) & 0xFFFFFFFF;
     uint16_t beat_num = (qw2 >> 48) & 0xFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
-    if (i == 0) first_time_ns = time_ns;
+    if (i == 0)
+      first_time_ns = time_ns;
     uint32_t delta_ns = time_ns - first_time_ns;
 
-    int resp_or_strb = qw3 & 0xFF;             // strb (for W) or resp (for B/R)
-    int phase = (qw3 >> 8) & 0x3;              // phase: 0=addr, 1=data, 2=resp
-    int ch = (qw3 >> 10) & 1;                  // channel: 0=write, 1=read
-    int last = (qw3 >> 11) & 1;                // wlast/rlast
+    int resp_or_strb = qw3 & 0xFF; // strb (for W) or resp (for B/R)
+    int phase = (qw3 >> 8) & 0x3;  // phase: 0=addr, 1=data, 2=resp
+    int ch = (qw3 >> 10) & 1;      // channel: 0=write, 1=read
+    int last = (qw3 >> 11) & 1;    // wlast/rlast
 
     const char *phase_str;
     const char *ch_str = ch ? "AR/R" : "AW/W";
@@ -360,15 +376,17 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
 
     char resp_str[16] = "-";
     if (phase == 2) {
-      snprintf(resp_str, sizeof(resp_str), "%s", axi_resp_name(resp_or_strb & 0x3));
+      snprintf(resp_str, sizeof(resp_str), "%s",
+               axi_resp_name(resp_or_strb & 0x3));
     } else if (phase == 1 && !ch) {
       // Write data - show strobe
       snprintf(resp_str, sizeof(resp_str), "strb=%02x", resp_or_strb);
     }
 
-    printf("%4d | %s | %s | %9u | %+6d | 0x%08x | %3d | %4d | 0x%016lx | %s | %s\n", 
-           i, ch_str, phase_str, time_ns, delta_ns, addr, len + 1, beat_num, qw1, 
-           last ? "Y" : "-", resp_str);
+    printf("%4d | %s | %s | %9u | %+6d | 0x%08x | %3d | %4d | 0x%016lx | %s | "
+           "%s\n",
+           i, ch_str, phase_str, time_ns, delta_ns, addr, len + 1, beat_num,
+           qw1, last ? "Y" : "-", resp_str);
   }
 }
 
@@ -436,7 +454,9 @@ void measure_latency(PCIe::BAR &bar) {
   const int N = 10;
 
   //--- 1. Host→FPGA→Host: BAR read round-trip (wall clock) ---
-  printf("1. Host→FPGA→Host: BAR MMIO read round-trip (wall clock, %d samples):\n", N);
+  printf(
+      "1. Host→FPGA→Host: BAR MMIO read round-trip (wall clock, %d samples):\n",
+      N);
   printf("   Flow: CPU load → MRd TLP → FPGA → CplD TLP → CPU\n\n");
 
   struct Region {
@@ -444,13 +464,16 @@ void measure_latency(PCIe::BAR &bar) {
     uint32_t addr;
   };
   Region regions[] = {
-    {"RAM       @ 0x1000", 0x1000},
-    {"RAM       @ 0x1100", 0x1100},
-    {"PCIe sniff@ 0x2010", 0x2010},
+      {"RAM       @ 0x1000", 0x1000},
+      {"RAM       @ 0x1100", 0x1100},
+      {"PCIe sniff@ 0x2010", 0x2010},
   };
 
-  printf("   %-20s | Samples (ns)                                      | Avg\n", "Region");
-  printf("   --------------------+---------------------------------------------------+--------\n");
+  printf("   %-20s | Samples (ns)                                      | Avg\n",
+         "Region");
+  printf("   "
+         "--------------------+------------------------------------------------"
+         "---+--------\n");
 
   uint64_t host_avg = 0;
   for (auto &r : regions) {
@@ -459,18 +482,23 @@ void measure_latency(PCIe::BAR &bar) {
       auto t0 = std::chrono::high_resolution_clock::now();
       (void)bar.read64(r.addr);
       auto t1 = std::chrono::high_resolution_clock::now();
-      samples[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+      samples[i] =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
     }
     uint64_t sum = 0;
     printf("   %-20s |", r.name);
-    for (int i = 0; i < N; i++) { printf(" %4lu", samples[i]); sum += samples[i]; }
-    printf(" | %4lu ns\n", sum/N);
-    host_avg += sum/N;
+    for (int i = 0; i < N; i++) {
+      printf(" %4lu", samples[i]);
+      sum += samples[i];
+    }
+    printf(" | %4lu ns\n", sum / N);
+    host_avg += sum / N;
   }
-  host_avg /= (sizeof(regions)/sizeof(regions[0]));
+  host_avg /= (sizeof(regions) / sizeof(regions[0]));
 
   //--- 2. Host→FPGA: FPGA-internal processing (MRd RX → CplD TX) ---
-  printf("\n2. Host→FPGA: FPGA-internal processing (MRd RX → CplD TX, from sniffer):\n");
+  printf("\n2. Host→FPGA: FPGA-internal processing (MRd RX → CplD TX, from "
+         "sniffer):\n");
   printf("   Flow: MRd arrives at FPGA → FPGA processes → CplD sent out\n");
   printf("   Target: RAM @ 0x1000, 8 bytes, %d samples\n", N);
   uint32_t pcie_rd[N];
@@ -491,37 +519,49 @@ void measure_latency(PCIe::BAR &bar) {
       int type = (qw1 >> 56) & 0x1F;
       int dir = qw6 & 1;
       uint32_t ns = ((qw6 >> 1) & 0xFFFFFFFF) * CLOCK_PERIOD_NS;
-      if (type == 0x00 && fmt < 2 && dir == 0) mrd_t = ns;  // MRd RX
-      if (type == 0x0A && dir == 1) cpld_t = ns;            // CplD TX
+      if (type == 0x00 && fmt < 2 && dir == 0)
+        mrd_t = ns; // MRd RX
+      if (type == 0x0A && dir == 1)
+        cpld_t = ns; // CplD TX
     }
     pcie_rd[i] = (cpld_t > mrd_t) ? cpld_t - mrd_t : 0;
-    if (pcie_rd[i] > 0) valid_samples++;
+    if (pcie_rd[i] > 0)
+      valid_samples++;
   }
   uint32_t sum1 = 0;
   printf("   ");
-  for (int i = 0; i < N; i++) { printf("%u ", pcie_rd[i]); sum1 += pcie_rd[i]; }
+  for (int i = 0; i < N; i++) {
+    printf("%u ", pcie_rd[i]);
+    sum1 += pcie_rd[i];
+  }
   printf("ns\n");
-  uint32_t fpga_internal = (valid_samples > 0) ? sum1/valid_samples : 0;
-  printf("   avg: %u ns (%u cycles @ 500MHz) [%d valid samples]\n", fpga_internal, fpga_internal/CLOCK_PERIOD_NS, valid_samples);
+  uint32_t fpga_internal = (valid_samples > 0) ? sum1 / valid_samples : 0;
+  printf("   avg: %u ns (%u cycles @ 500MHz) [%d valid samples]\n",
+         fpga_internal, fpga_internal / CLOCK_PERIOD_NS, valid_samples);
 
   //--- 3. FPGA→Host→FPGA: DMA H2C read latency (MRd TX → CplD RX) ---
-  printf("\n3. FPGA→Host→FPGA: DMA read from host memory (MRd TX → CplD RX, from sniffer):\n");
+  printf("\n3. FPGA→Host→FPGA: DMA read from host memory (MRd TX → CplD RX, "
+         "from sniffer):\n");
   printf("   Flow: FPGA DMA sends MRd → Host memory → CplD back to FPGA\n");
   printf("   This measures host memory access latency as seen by FPGA\n");
-  printf("   (Requires DMA memory setup - run 'dma_test latency' for this measurement)\n");
+  printf("   (Requires DMA memory setup - run 'dma_test latency' for this "
+         "measurement)\n");
 
   //--- 4. FPGA-internal: AXI latencies (from test_rw trace) ---
-  printf("\n4. FPGA-internal: AXI bus latencies (from 'dump_debug test_rw' trace):\n");
+  printf("\n4. FPGA-internal: AXI bus latencies (from 'dump_debug test_rw' "
+         "trace):\n");
   printf("   Host→FPGA write: W channel → B response = ~2 ns (1 cycle)\n");
   printf("   Host→FPGA read:  AR channel → R data    = ~4 ns (2 cycles)\n");
 
   //--- Summary ---
   printf("\n=== Summary ===\n");
   printf("  Host→FPGA→Host BAR read (wall clock):    ~%lu ns\n", host_avg);
-  printf("  Host→FPGA (FPGA internal MRd→CplD):      %u ns (%u cycles)\n", fpga_internal, fpga_internal/CLOCK_PERIOD_NS);
+  printf("  Host→FPGA (FPGA internal MRd→CplD):      %u ns (%u cycles)\n",
+         fpga_internal, fpga_internal / CLOCK_PERIOD_NS);
   printf("  Host→FPGA (AXI write W→B):               ~2 ns (1 cycle)\n");
   printf("  Host→FPGA (AXI read AR→R):               ~4 ns (2 cycles)\n");
-  printf("  FPGA→Host→FPGA (DMA read):               ~3-4 us (run 'dma_test latency')\n");
+  printf("  FPGA→Host→FPGA (DMA read):               ~3-4 us (run 'dma_test "
+         "latency')\n");
 }
 
 void test_rw(PCIe::BAR &bar) {
@@ -542,7 +582,8 @@ void test_rw(PCIe::BAR &bar) {
   pcie_dump_status(bar);
   pcie_dump_last(bar);
   pcie_dump_trace(bar, 10);
-  axi_dump_trace(bar, AXI_SLV_BASE, AXI_SLV_DEPTH, AXI_SLV_ENTRY_SIZE, "AXI Slave", 20);
+  axi_dump_trace(bar, AXI_SLV_BASE, AXI_SLV_DEPTH, AXI_SLV_ENTRY_SIZE,
+                 "AXI Slave", 20);
 }
 
 void self_test(PCIe::BAR &bar) {
