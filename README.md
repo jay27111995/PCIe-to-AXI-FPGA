@@ -48,6 +48,7 @@ sudo ./dma_test 0000:b1:00.0 h2c 64
 | [Host Tools](docs/host-tools.md) | Host tool usage and commands |
 | [Simulation](docs/simulation.md) | Verilator testbench and co-simulation |
 | [FPGA Build](docs/fpga-build.md) | Building and programming the FPGA |
+| [Performance](docs/performance.md) | Measurements, analysis, optimization roadmap |
 
 ## Project Structure
 
@@ -79,9 +80,9 @@ sudo ./dma_test 0000:b1:00.0 h2c 64
 |---------------|-------------------|----------------------------------|
 | 0x0000-0x0FFF | DMA Engine        | Control, status, descriptors     |
 | 0x1000-0x1FFF | Local RAM         | 4KB buffer (host + DMA access)   |
-| 0x2000-0x2FFF | PCIe Sniffer      | 32-entry TLP trace               |
-| 0x3000-0x37FF | AXI Slave Sniffer | 64-entry BAR access trace        |
-| 0x3800-0x3FFF | AXI Master Sniffer| 64-entry DMA trace               |
+| 0x2000-0x3FFF | PCIe Sniffer      | 128-entry TLP trace              |
+| 0x4000-0x5FFF | AXI Slave Sniffer | 128-entry BAR access trace       |
+| 0x6000-0x7FFF | AXI Master Sniffer| 256-entry DMA trace              |
 
 ## Example: Trace a BAR Read
 
