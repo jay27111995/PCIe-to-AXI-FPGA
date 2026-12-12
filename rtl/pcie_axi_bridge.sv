@@ -185,31 +185,53 @@ module pcie_axi_bridge
     end
 
     //=========================================================================
-    // Host Memory Read (AXI Master AR -> PCIe MRd -> CplD -> AXI Master R)
-    // Translates AXI read requests into PCIe MRd TLPs
+    // Host Memory Read (AXI Master AR -> PCIe MRd -> CplD(s) -> AXI Master R)
+    // Supports burst: arlen beats requested, receive (arlen+1)*2 DW in CplDs
+    // R-Tile can return up to 8 DW (32 bytes) per CplD = 4 AXI beats
     //=========================================================================
     logic [63:0] host_mrd_addr;
+    logic [7:0]  host_mrd_len;       // Burst length - 1 (from arlen)
     logic [7:0]  host_mrd_tag;
     logic        host_mrd_pending;   // Request waiting to be sent
-    logic        host_mrd_inflight;  // MRd TLP sent, waiting for CplD
-
-    // Always single-beat responses (burst not yet supported)
-    assign m_axi_rlast = 1'b1;
+    logic        host_mrd_inflight;  // MRd TLP sent, waiting for CplD(s)
+    logic [7:0]  host_mrd_beats_left; // R beats remaining to send
+    logic [7:0]  host_mrd_beats_rcvd; // CplD beats received so far
+    
+    // Buffer for received CplD data (up to 16 beats = 128 bytes)
+    logic [63:0] host_mrd_buf [16];
+    logic [3:0]  host_mrd_buf_wr_ptr;
+    logic [3:0]  host_mrd_buf_rd_ptr;
+    
+    // Track rlast
+    logic host_mrd_rlast_r;
+    assign m_axi_rlast = host_mrd_rlast_r;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             m_axi_arready <= 1;
             m_axi_rvalid <= 0;
             m_axi_rresp <= AXI_OKAY;
+            m_axi_rdata <= 0;
             host_mrd_pending <= 0;
             host_mrd_inflight <= 0;
             host_mrd_tag <= 0;
+            host_mrd_len <= 0;
+            host_mrd_beats_left <= 0;
+            host_mrd_beats_rcvd <= 0;
+            host_mrd_buf_wr_ptr <= 0;
+            host_mrd_buf_rd_ptr <= 0;
+            host_mrd_rlast_r <= 0;
         end else begin
             // Accept new read request from AXI master
-            if (m_axi_arvalid && m_axi_arready && !host_mrd_pending) begin
+            if (m_axi_arvalid && m_axi_arready && !host_mrd_pending && !host_mrd_inflight) begin
                 host_mrd_addr <= m_axi_araddr;
+                host_mrd_len <= m_axi_arlen;
                 host_mrd_pending <= 1;
                 host_mrd_tag <= host_mrd_tag + 1;
+                host_mrd_beats_left <= m_axi_arlen + 1;
+                host_mrd_beats_rcvd <= 0;
+                host_mrd_buf_wr_ptr <= 0;
+                host_mrd_buf_rd_ptr <= 0;
                 m_axi_arready <= 0;
             end
 
@@ -219,28 +241,67 @@ module pcie_axi_bridge
                 host_mrd_inflight <= 1;
             end
 
-            // Receive CplD from host
+            // Receive CplD from host - may contain multiple DWs
+            // CplD data layout: rx_st_data[63:0] = first QW, [127:64] = second QW, etc.
             if (host_mrd_inflight && rx_is_cpld && cpl_rx_tag == host_mrd_tag) begin
-                m_axi_rdata <= rx_st_data[63:0];
+                // Store received data in buffer (up to 4 QWs per CplD)
+                // CplD length is in rx_len (DW count), we get len/2 QWs
+                if (host_mrd_beats_rcvd < host_mrd_len + 1) begin
+                    host_mrd_buf[host_mrd_buf_wr_ptr] <= rx_st_data[63:0];
+                    host_mrd_buf_wr_ptr <= host_mrd_buf_wr_ptr + 1;
+                    host_mrd_beats_rcvd <= host_mrd_beats_rcvd + 1;
+                end
+                if (host_mrd_beats_rcvd + 1 < host_mrd_len + 1 && rx_len >= 4) begin
+                    host_mrd_buf[host_mrd_buf_wr_ptr + 1] <= rx_st_data[127:64];
+                    host_mrd_buf_wr_ptr <= host_mrd_buf_wr_ptr + 2;
+                    host_mrd_beats_rcvd <= host_mrd_beats_rcvd + 2;
+                end
+                if (host_mrd_beats_rcvd + 2 < host_mrd_len + 1 && rx_len >= 6) begin
+                    host_mrd_buf[host_mrd_buf_wr_ptr + 2] <= rx_st_data[191:128];
+                    host_mrd_buf_wr_ptr <= host_mrd_buf_wr_ptr + 3;
+                    host_mrd_beats_rcvd <= host_mrd_beats_rcvd + 3;
+                end
+                if (host_mrd_beats_rcvd + 3 < host_mrd_len + 1 && rx_len >= 8) begin
+                    host_mrd_buf[host_mrd_buf_wr_ptr + 3] <= rx_st_data[255:192];
+                    host_mrd_buf_wr_ptr <= host_mrd_buf_wr_ptr + 4;
+                    host_mrd_beats_rcvd <= host_mrd_beats_rcvd + 4;
+                end
+            end
+            
+            // Output R beats from buffer when available
+            if (host_mrd_inflight && !m_axi_rvalid && host_mrd_buf_rd_ptr < host_mrd_buf_wr_ptr) begin
+                m_axi_rdata <= host_mrd_buf[host_mrd_buf_rd_ptr];
                 m_axi_rvalid <= 1;
-                host_mrd_inflight <= 0;
-                m_axi_arready <= 1;
+                host_mrd_rlast_r <= (host_mrd_beats_left == 1);
             end
 
             // AXI R handshake complete
             if (m_axi_rvalid && m_axi_rready) begin
                 m_axi_rvalid <= 0;
+                host_mrd_buf_rd_ptr <= host_mrd_buf_rd_ptr + 1;
+                host_mrd_beats_left <= host_mrd_beats_left - 1;
+                host_mrd_rlast_r <= 0;
+                
+                // All beats sent - ready for next request
+                if (host_mrd_beats_left == 1) begin
+                    host_mrd_inflight <= 0;
+                    m_axi_arready <= 1;
+                end
             end
         end
     end
 
     //=========================================================================
     // Host Memory Write (AXI Master AW+W -> PCIe MWr -> AXI Master B)
-    // Translates AXI write requests into PCIe MWr TLPs
+    // Supports burst: awlen beats buffered, sent as one MWr TLP
+    // Max burst: 4 beats (32 bytes) to fit in 256-bit data bus
     //=========================================================================
     logic [63:0] host_mwr_addr;
-    logic [63:0] host_mwr_data;
-    logic        host_mwr_pending;  // Request waiting to be sent
+    logic [7:0]  host_mwr_len;        // Burst length - 1 (from awlen)
+    logic [63:0] host_mwr_buf [4];    // Buffer for up to 4 beats (256 bits)
+    logic [2:0]  host_mwr_buf_cnt;    // Beats buffered so far
+    logic        host_mwr_aw_rcvd;    // AW received
+    logic        host_mwr_pending;    // All beats received, ready to send TLP
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -249,14 +310,31 @@ module pcie_axi_bridge
             m_axi_bvalid <= 0;
             m_axi_bresp <= AXI_OKAY;
             host_mwr_pending <= 0;
+            host_mwr_aw_rcvd <= 0;
+            host_mwr_len <= 0;
+            host_mwr_buf_cnt <= 0;
         end else begin
-            // Accept new write request from AXI master
-            if (m_axi_awvalid && m_axi_wvalid && m_axi_awready && !host_mwr_pending) begin
+            // Accept AW (address phase)
+            if (m_axi_awvalid && m_axi_awready && !host_mwr_aw_rcvd && !host_mwr_pending) begin
                 host_mwr_addr <= m_axi_awaddr;
-                host_mwr_data <= m_axi_wdata;
-                host_mwr_pending <= 1;
+                // Limit burst to 4 beats (fits in one TLP data)
+                host_mwr_len <= (m_axi_awlen > 3) ? 8'd3 : m_axi_awlen;
+                host_mwr_aw_rcvd <= 1;
+                host_mwr_buf_cnt <= 0;
                 m_axi_awready <= 0;
-                m_axi_wready <= 0;
+            end
+
+            // Accept W beats
+            if (m_axi_wvalid && m_axi_wready && host_mwr_aw_rcvd && !host_mwr_pending) begin
+                host_mwr_buf[host_mwr_buf_cnt[1:0]] <= m_axi_wdata;
+                host_mwr_buf_cnt <= host_mwr_buf_cnt + 1;
+                
+                // Check if all beats received
+                if (m_axi_wlast || host_mwr_buf_cnt == host_mwr_len) begin
+                    host_mwr_pending <= 1;
+                    host_mwr_aw_rcvd <= 0;
+                    m_axi_wready <= 0;
+                end
             end
 
             // TX sent the MWr TLP - return B response
@@ -524,6 +602,7 @@ module pcie_axi_bridge
 
                 //-------------------------------------------------------------
                 // Host Memory Read: FPGA reads from host via PCIe MRd
+                // Length = (arlen + 1) * 2 DW = (arlen + 1) * 8 bytes
                 //-------------------------------------------------------------
                 TX_HOST_MRD: begin
                     // Build MRd TLP header (4DW, no data)
@@ -533,8 +612,8 @@ module pcie_axi_bridge
                     tx_st_dvalid <= 0;
                     host_mrd_ready_pulse <= 1;
                     tx_hdr_r <= {
-                        // DW0: Fmt=001 (4DW no data), Type=00000 (MRd), Length=2DW
-                        {3'b001, 5'b00000, 8'b0, 6'b0, 10'd2},
+                        // DW0: Fmt=001 (4DW no data), Type=00000 (MRd), Length=(len+1)*2 DW
+                        {3'b001, 5'b00000, 8'b0, 6'b0, ({2'b0, host_mrd_len} + 10'd1) << 1},
                         // DW1: Requester ID (us), Tag, First/Last BE
                         {completer_id, host_mrd_tag, 4'hF, 4'hF},
                         // DW2: Address[63:32]
@@ -548,6 +627,7 @@ module pcie_axi_bridge
 
                 //-------------------------------------------------------------
                 // Host Memory Write: FPGA writes to host via PCIe MWr
+                // Length = (awlen + 1) * 2 DW, data from buffer
                 //-------------------------------------------------------------
                 TX_HOST_MWR: begin
                     // Build MWr TLP header (4DW with data)
@@ -557,8 +637,8 @@ module pcie_axi_bridge
                     tx_st_dvalid <= 1;
                     host_mwr_ready_pulse <= 1;
                     tx_hdr_r <= {
-                        // DW0: Fmt=011 (4DW+data), Type=00000 (MWr), Length=2DW
-                        {3'b011, 5'b00000, 8'b0, 6'b0, 10'd2},
+                        // DW0: Fmt=011 (4DW+data), Type=00000 (MWr), Length=(len+1)*2 DW
+                        {3'b011, 5'b00000, 8'b0, 6'b0, ({2'b0, host_mwr_len} + 10'd1) << 1},
                         // DW1: Requester ID (us), Tag=0, First/Last BE
                         {completer_id, 8'h00, 4'hF, 4'hF},
                         // DW2: Address[63:32]
@@ -566,7 +646,8 @@ module pcie_axi_bridge
                         // DW3: Address[31:2], reserved
                         {host_mwr_addr[31:2], 2'b00}
                     };
-                    tx_data_r <= {192'b0, host_mwr_data};
+                    // Pack buffer into tx_data (up to 4 QWs = 256 bits)
+                    tx_data_r <= {host_mwr_buf[3], host_mwr_buf[2], host_mwr_buf[1], host_mwr_buf[0]};
                     tx_state <= TX_SEND;
                 end
 

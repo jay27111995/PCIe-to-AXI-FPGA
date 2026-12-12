@@ -431,10 +431,11 @@ module dma_h2c (
 
                 RD_ADDR: begin
                     m_host_araddr <= cur_host;
-                    // Note: Bridge doesn't support burst yet, force single beat
-                    m_host_arlen <= 0;  // Single beat
+                    // Bridge supports burst up to 16 beats, but limit to 4 for efficiency
+                    // (4 beats = 32 bytes fits in one CplD)
+                    m_host_arlen <= (cur_burst_len > 4) ? 8'd3 : (cur_burst_len - 1);
                     m_host_arvalid <= 1;
-                    beats_to_read <= 1;  // Only 1 beat per transaction
+                    beats_to_read <= (cur_burst_len > 4) ? 8'd4 : cur_burst_len;
                     
                     if (m_host_arvalid && m_host_arready) begin
                         m_host_arvalid <= 0;
@@ -450,15 +451,18 @@ module dma_h2c (
                         buf_wr_ptr <= buf_wr_ptr + 1;
                         beats_buffered <= beats_buffered + 1;
                         beats_to_read <= beats_to_read - 1;
-                        m_host_rready <= 0;
                         
-                        // With single-beat host reads, check if we have enough in buffer
-                        if (beats_buffered + 1 >= cur_burst_len) begin
-                            state <= WR_ADDR;
-                        end else begin
-                            // Need more data from host, go back to RD_ADDR
-                            cur_host <= cur_host + 8;  // Next 8 bytes
-                            state <= RD_ADDR;
+                        // Check for last beat (rlast) or beat count
+                        if (m_host_rlast || beats_to_read == 1) begin
+                            m_host_rready <= 0;
+                            // Check if we have all beats for this burst
+                            if (beats_buffered + 1 >= cur_burst_len) begin
+                                state <= WR_ADDR;
+                            end else begin
+                                // Need more data from host, issue another read
+                                cur_host <= cur_host + ({24'b0, beats_buffered + 1} << 3);
+                                state <= RD_ADDR;
+                            end
                         end
                     end
                 end
@@ -581,7 +585,7 @@ module dma_c2h (
         RD_ADDR,
         RD_DATA,
         WR_ADDR,
-        WR_DATA,
+        WR_DATA_BURST,
         WR_RESP,
         DONE_STATE
     } state_e;
@@ -674,48 +678,63 @@ module dma_c2h (
                 end
 
                 WR_ADDR: begin
-                    // Assert AW and W together for maximum compatibility
+                    // Bridge supports burst up to 4 beats (32 bytes per TLP)
+                    // Calculate how many beats to write in this burst
                     m_host_awaddr <= cur_host;
-                    m_host_awlen <= 0;  // Single beat (bridge doesn't support burst)
+                    // Limit to 4 beats or remaining beats, whichever is smaller
+                    if (buf_wr_ptr - buf_rd_ptr >= 4) begin
+                        m_host_awlen <= 8'd3;  // 4 beats
+                        beats_to_write <= 8'd4;
+                    end else begin
+                        m_host_awlen <= buf_wr_ptr - buf_rd_ptr - 1;
+                        beats_to_write <= buf_wr_ptr - buf_rd_ptr;
+                    end
                     m_host_awvalid <= 1;
-                    m_host_wdata <= data_buf[buf_rd_ptr];
-                    m_host_wvalid <= 1;
-                    m_host_wlast <= 1;
-                    state <= WR_DATA;
+                    state <= WR_DATA_BURST;
                 end
 
-                WR_DATA: begin
-                    // Handle AW and W channels (can complete in any order)
-                    if (m_host_awvalid && m_host_awready)
+                WR_DATA_BURST: begin
+                    // Wait for AW to be accepted, then send W beats
+                    if (m_host_awvalid && m_host_awready) begin
                         m_host_awvalid <= 0;
-                    if (m_host_wvalid && m_host_wready) begin
-                        m_host_wvalid <= 0;
-                        m_host_wlast <= 0;
                     end
                     
-                    // Both channels done - wait for B response
-                    if (!m_host_awvalid && !m_host_wvalid) begin
-                        m_host_bready <= 1;
-                        state <= WR_RESP;
-                    end else if ((m_host_awvalid && m_host_awready) && (m_host_wvalid && m_host_wready)) begin
-                        // Both accepted in same cycle - go directly to WR_RESP
-                        m_host_awvalid <= 0;
-                        m_host_wvalid <= 0;
-                        m_host_wlast <= 0;
-                        m_host_bready <= 1;
-                        state <= WR_RESP;
+                    // Send W beat when AW accepted or already accepted
+                    if (!m_host_awvalid || (m_host_awvalid && m_host_awready)) begin
+                        if (!m_host_wvalid) begin
+                            m_host_wdata <= data_buf[buf_rd_ptr];
+                            m_host_wvalid <= 1;
+                            m_host_wlast <= (beats_to_write == 1);
+                        end
+                    end
+                    
+                    // W beat accepted
+                    if (m_host_wvalid && m_host_wready) begin
+                        buf_rd_ptr <= buf_rd_ptr + 1;
+                        beats_to_write <= beats_to_write - 1;
+                        
+                        if (m_host_wlast) begin
+                            m_host_wvalid <= 0;
+                            m_host_wlast <= 0;
+                            m_host_bready <= 1;
+                            state <= WR_RESP;
+                        end else begin
+                            // Send next beat
+                            m_host_wdata <= data_buf[buf_rd_ptr + 1];
+                            m_host_wlast <= (beats_to_write == 2);
+                        end
                     end
                 end
 
                 WR_RESP: begin
                     if (m_host_bvalid && m_host_bready) begin
                         m_host_bready <= 0;
-                        buf_rd_ptr <= buf_rd_ptr + 1;
-                        cur_host <= cur_host + 8;  // 8 bytes per beat
+                        // Update host address by bytes written (beats * 8)
+                        cur_host <= cur_host + ({24'b0, m_host_awlen + 1} << 3);
                         
                         // Check if more beats in buffer to write
-                        if (buf_rd_ptr + 1 < buf_wr_ptr) begin
-                            // More data in buffer, go back to WR_ADDR
+                        if (buf_rd_ptr < buf_wr_ptr) begin
+                            // More data in buffer, issue another write burst
                             state <= WR_ADDR;
                         end else begin
                             // Buffer empty, update counters and check if done
