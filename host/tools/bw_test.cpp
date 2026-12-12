@@ -282,6 +282,8 @@ void usage(const char *prog) {
 // Main
 //=============================================================================
 int main(int argc, char *argv[]) {
+  (void)argc;
+  (void)argv;
   printf("=== PCIe Bandwidth Test ===\n\n");
   printf("WARNING: This tool is currently DISABLED.\n");
   printf("Rapid BAR accesses cause the PCIe link to hang.\n");
@@ -291,89 +293,4 @@ int main(int argc, char *argv[]) {
   printf("  ./dma_test <dev> all          # DMA functional tests\n");
   printf("  ./dma_test <dev> latency      # DMA latency\n");
   return 1;
-
-#if 0  // Disabled until RTL fix
-  if (argc < 2) {
-    usage(argv[0]);
-    return 1;
-  }
-
-  const char *device = argv[1];
-  const char *cmd = (argc > 2) ? argv[2] : "all";
-  int size = (argc > 3) ? atoi(argv[3]) : 256;
-  int iterations = (argc > 4) ? atoi(argv[4]) : 100;
-
-  if (size > RAM_SIZE) {
-    printf("Size %d exceeds RAM size %d, clamping.\n", size, RAM_SIZE);
-    size = RAM_SIZE;
-  }
-
-  PCIe::Function pf(device);
-  auto &hwBar = *pf.BARs[0];
-  hwBar.map();
-  PCIe::HwBAR bar(hwBar);
-
-  printf("=== PCIe Bandwidth Test ===\n");
-  printf("Device: %s\n", device);
-
-  // Allocate DMA-able host memory
-  // Use a fixed IOVA that won't conflict with anything
-  uint64_t iova = 0x100000000ULL; // 4GB mark
-  void *host_buf = pf.createDmaArea(RAM_SIZE, iova);
-  if (!host_buf) {
-    fprintf(stderr, "ERROR: Failed to allocate DMA buffer\n");
-    return 1;
-  }
-  printf("DMA buffer: vaddr=%p, iova=0x%lx, size=%d\n", host_buf, iova,
-         RAM_SIZE);
-
-  if (strcmp(cmd, "h2c") == 0) {
-    bandwidth_test(bar, host_buf, iova, size, iterations, true);
-  } else if (strcmp(cmd, "c2h") == 0) {
-    bandwidth_test(bar, host_buf, iova, size, iterations, false);
-  } else if (strcmp(cmd, "latency") == 0) {
-    latency_test(bar, host_buf, iova, iterations);
-  } else if (strcmp(cmd, "bar") == 0) {
-    bar_bandwidth_test(bar, iterations);
-  } else if (strcmp(cmd, "verify") == 0) {
-    printf("\n=== Data Integrity Test ===\n");
-    printf("H2C verify (%d bytes): %s\n", size,
-           verify_transfer(bar, host_buf, iova, size, true) ? "PASS" : "FAIL");
-    printf("C2H verify (%d bytes): %s\n", size,
-           verify_transfer(bar, host_buf, iova, size, false) ? "PASS" : "FAIL");
-  } else if (strcmp(cmd, "all") == 0) {
-    // Quick verification first
-    printf("\n--- Verifying data integrity ---\n");
-    bool h2c_ok = verify_transfer(bar, host_buf, iova, 64, true);
-    bool c2h_ok = verify_transfer(bar, host_buf, iova, 64, false);
-    printf("H2C: %s, C2H: %s\n", h2c_ok ? "OK" : "FAIL",
-           c2h_ok ? "OK" : "FAIL");
-
-    if (!h2c_ok || !c2h_ok) {
-      printf("\nData integrity check failed, skipping bandwidth tests.\n");
-      return 1;
-    }
-
-    // BAR bandwidth (reduced iterations to avoid PCIe flooding)
-    bar_bandwidth_test(bar, 1000);
-
-    // DMA bandwidth (reduced iterations)
-    bandwidth_test(bar, host_buf, iova, 256, 10, true);
-    bandwidth_test(bar, host_buf, iova, 256, 10, false);
-
-    // Larger transfers (reduced iterations)
-    bandwidth_test(bar, host_buf, iova, RAM_SIZE, 10, true);
-    bandwidth_test(bar, host_buf, iova, RAM_SIZE, 10, false);
-
-    // Latency (reduced)
-    latency_test(bar, host_buf, iova, 10);
-  } else {
-    printf("Unknown command: %s\n", cmd);
-    usage(argv[0]);
-    return 1;
-  }
-
-  printf("\nDone.\n");
-  return 0;
 }
-#endif  // Disabled
