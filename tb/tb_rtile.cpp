@@ -12,8 +12,8 @@ std::map<uint64_t, uint64_t> host_mem;
 
 struct PendingCpl {
   uint8_t tag;
-  uint16_t length_dw;    // Length in DWs
-  uint64_t data[4];      // Up to 4 QWs (8 DW = 32 bytes)
+  uint16_t length_dw; // Length in DWs
+  uint64_t data[4];   // Up to 4 QWs (8 DW = 32 bytes)
 };
 std::vector<PendingCpl> pending_cpls;
 
@@ -51,7 +51,8 @@ void tick() {
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
       // Write multiple QWs from tx_st_data
       for (int i = 0; i < num_qws && i < 4; i++) {
-        uint64_t data = ((uint64_t)dut->tx_st_data[i*2 + 1] << 32) | dut->tx_st_data[i*2];
+        uint64_t data = ((uint64_t)dut->tx_st_data[i * 2 + 1] << 32) |
+                        dut->tx_st_data[i * 2];
         host_mem[addr + i * 8] = data;
       }
     }
@@ -63,13 +64,13 @@ void tick() {
     int byte_count = cpl.length_dw * 4;
     // CplD header: Fmt=010, Type=01010, Length=length_dw
     dut->rx_st_hdr[3] = (0b010 << 29) | (0b01010 << 24) | cpl.length_dw;
-    dut->rx_st_hdr[2] = (0x0100 << 16) | byte_count;  // Completer ID, byte count
-    dut->rx_st_hdr[1] = (0x0100 << 16) | (cpl.tag << 8);  // Requester ID, tag
-    dut->rx_st_hdr[0] = 0;  // Lower addr
+    dut->rx_st_hdr[2] = (0x0100 << 16) | byte_count; // Completer ID, byte count
+    dut->rx_st_hdr[1] = (0x0100 << 16) | (cpl.tag << 8); // Requester ID, tag
+    dut->rx_st_hdr[0] = 0;                               // Lower addr
     // Pack data QWs into rx_st_data (256 bits = 4 QWs)
     for (int i = 0; i < 4; i++) {
-      dut->rx_st_data[i*2] = cpl.data[i] & 0xFFFFFFFF;
-      dut->rx_st_data[i*2 + 1] = (cpl.data[i] >> 32) & 0xFFFFFFFF;
+      dut->rx_st_data[i * 2] = cpl.data[i] & 0xFFFFFFFF;
+      dut->rx_st_data[i * 2 + 1] = (cpl.data[i] >> 32) & 0xFFFFFFFF;
     }
     dut->rx_st_sop = 1;
     dut->rx_st_eop = 1;
@@ -713,34 +714,36 @@ test13:
       // QW0: {24'b0, len[7:0], addr[31:0]}
       // QW2: {beat_num[15:0], timestamp[31:0], 16'b0}
       // QW3: {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
-      
+
       uint64_t qw0, qw2, qw3;
-      send_mrd(0x6040, 0x86);  // QW0
+      send_mrd(0x6040, 0x86); // QW0
       if (wait_cpld_any(0x86, &qw0)) {
         uint32_t addr = qw0 & 0xFFFFFFFF;
         uint8_t len = (qw0 >> 32) & 0xFF;
-        printf("    Entry 0 QW0: addr=0x%08x, len=%d (burst=%d beats)\n", addr, len, len + 1);
+        printf("    Entry 0 QW0: addr=0x%08x, len=%d (burst=%d beats)\n", addr,
+               len, len + 1);
       }
-      
-      send_mrd(0x6050, 0x87);  // QW2
+
+      send_mrd(0x6050, 0x87); // QW2
       if (wait_cpld_any(0x87, &qw2)) {
         uint32_t timestamp = (qw2 >> 16) & 0xFFFFFFFF;
         uint16_t beat_num = (qw2 >> 48) & 0xFFFF;
-        printf("    Entry 0 QW2: timestamp=%u, beat_num=%d\n", timestamp, beat_num);
+        printf("    Entry 0 QW2: timestamp=%u, beat_num=%d\n", timestamp,
+               beat_num);
       }
-      
-      send_mrd(0x6058, 0x88);  // QW3
+
+      send_mrd(0x6058, 0x88); // QW3
       if (wait_cpld_any(0x88, &qw3)) {
         uint8_t strb_resp = qw3 & 0xFF;
         uint8_t phase = (qw3 >> 8) & 0x3;
         uint8_t channel = (qw3 >> 10) & 0x1;
         uint8_t last = (qw3 >> 11) & 0x1;
-        const char* phase_str[] = {"addr", "data", "resp", "?"};
-        const char* chan_str[] = {"Write", "Read"};
-        printf("    Entry 0 QW3: %s %s, last=%d, strb/resp=0x%02x\n", 
+        const char *phase_str[] = {"addr", "data", "resp", "?"};
+        const char *chan_str[] = {"Write", "Read"};
+        printf("    Entry 0 QW3: %s %s, last=%d, strb/resp=0x%02x\n",
                chan_str[channel], phase_str[phase], last, strb_resp);
       }
-      
+
       printf("  [OK] PASS\n");
       pass++;
     } else {
