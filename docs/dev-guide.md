@@ -232,3 +232,22 @@ cd tb && ./run.sh && ./run_dma_burst_test.sh && ./run_tests.sh
 ```
 
 Expected output: All tests pass with 0 failures.
+
+## Known Issues / TODO
+
+### High Priority
+
+- [ ] **Fix bw_test PCIe hang** - Rapid BAR accesses cause link freeze. Likely RTL flow control or credit handling issue in pcie_axi_bridge.sv
+- [ ] **AXI sniffer in tight loops** - Sniffer doesn't capture reliably during rapid operations (works in test_rw, fails in latency loop)
+
+### Medium Priority
+
+- [ ] **DMA interrupt support** - MSI-X infrastructure exists but not fully tested on hardware
+- [ ] **Larger DMA transfers** - Currently limited to 4KB RAM, could add scatter-gather for bigger transfers
+
+### Performance Improvements (see [Performance](performance.md))
+
+1. **Larger TLPs** - Increase from 32B to 128B+ for better efficiency
+2. **Multiple outstanding transactions** - Issue multiple MRd requests with tag tracking
+3. **Wider datapath** - Use 512-bit AVST native interface instead of 64-bit AXI
+4. **Scatter-gather DMA** - Descriptor-based transfers for zero-copy I/O
