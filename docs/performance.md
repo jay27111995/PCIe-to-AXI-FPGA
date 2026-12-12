@@ -17,32 +17,37 @@ Performance measurements, analysis, and optimization roadmap for the PCIe-AXI br
 ## Hardware Measurements (Agilex 7 @ 500 MHz)
 
 **Measurement methodology:**
-- Wall clock times measured with `clock_gettime(CLOCK_MONOTONIC)` on host, averaged over 1000 iterations
-- FPGA internal times from sniffer timestamp deltas (500 MHz clock = 2 ns resolution)
-- DMA times include descriptor setup, transfer, and completion polling
+- **Wall clock**: `clock_gettime(CLOCK_MONOTONIC)` on host, averaged over 1000 iterations. Measures total time including software overhead, PCIe traversal, and FPGA processing.
+- **FPGA internal**: Sniffer timestamp deltas (500 MHz clock = 2 ns resolution). Measures only FPGA-side processing.
 
 ### Host → FPGA (BAR MMIO, DMA H2C)
 
-| Metric | Value | Notes |
-|--------|-------|-------|
-| BAR MMIO write | ~400-500 ns | Posted write, no completion |
-| BAR MMIO read (round-trip) | ~850-900 ns | Includes CplD return |
-| DMA H2C (64B) | ~11 μs | Host memory → FPGA RAM |
+| Metric | Value | Method | Notes |
+|--------|-------|--------|-------|
+| BAR MMIO write | ~400-500 ns | Wall clock | Posted write, no completion |
+| BAR MMIO read | ~850-900 ns | Wall clock | Full round-trip |
+| DMA H2C (64B) | ~11 μs | Wall clock | Start command → completion status |
 
 ### FPGA → Host (DMA C2H, Memory Read)
 
-| Metric | Value | Notes |
-|--------|-------|-------|
-| DMA C2H (256B) | ~1.5 μs | FPGA RAM → Host memory |
-| DMA read from host memory | ~3-4 μs | FPGA initiates MRd |
+| Metric | Value | Method | Notes |
+|--------|-------|--------|-------|
+| DMA C2H (256B) | ~1.5 μs | Wall clock | Start command → completion status |
+| Host memory read | ~3-4 μs | Sniffer | MRd TX → CplD RX timestamps |
 
-### FPGA Internal (from sniffer timestamps)
+### FPGA Internal
 
-| Metric | Value | Notes |
-|--------|-------|-------|
-| MRd → CplD | 10 ns (5 cycles) | PCIe bridge processing |
-| AXI write (W→B) | ~2 ns (1 cycle) | RAM write response |
-| AXI read (AR→R) | ~4 ns (2 cycles) | RAM read response |
+| Metric | Value | Method | Notes |
+|--------|-------|--------|-------|
+| BAR MRd → CplD | 10 ns (5 cycles) | Sniffer | RX MRd → TX CplD |
+| AXI write (W→B) | ~2 ns | Sniffer | W handshake → B response |
+| AXI read (AR→R) | ~4 ns | Sniffer | AR handshake → R response |
+
+### TODO: Detailed DMA Breakdown
+
+Need to capture sniffer traces during DMA to measure:
+- H2C: MRd TX time, CplD RX time, AXI write to local RAM time
+- C2H: AXI read from local RAM, MWr TX time
 
 ## Efficiency Analysis
 
