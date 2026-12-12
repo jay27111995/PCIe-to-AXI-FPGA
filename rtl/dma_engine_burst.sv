@@ -347,7 +347,7 @@ module dma_h2c_burst (
 
     // Data buffer for burst (max 16 beats)
     logic [63:0] data_buf [16];
-    logic [4:0]  buf_wr_ptr, buf_rd_ptr;
+    logic [3:0]  buf_wr_ptr, buf_rd_ptr;
     logic [4:0]  beats_buffered;
 
     typedef enum logic [3:0] {
@@ -567,7 +567,7 @@ module dma_c2h_burst (
 
     // Data buffer for burst (max 16 beats)
     logic [63:0] data_buf [16];
-    logic [4:0]  buf_wr_ptr, buf_rd_ptr;
+    logic [3:0]  buf_wr_ptr, buf_rd_ptr;
 
     typedef enum logic [3:0] {
         IDLE,

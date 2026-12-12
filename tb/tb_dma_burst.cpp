@@ -85,7 +85,7 @@ bool test_h2c(uint32_t host_addr, uint32_t local_addr, uint32_t length, uint8_t 
     
     // Setup host memory with test pattern
     for (uint32_t i = 0; i < length/8; i++) {
-        host_mem[host_addr/8 + i] = 0xH2C0000000000000ULL | (host_addr + i*8);
+        host_mem[host_addr/8 + i] = 0xABCD000000000000ULL | (host_addr + i*8);
     }
     
     // Configure DMA
