@@ -375,15 +375,17 @@ module axi_sniffer #(
                 end
 
                 RD_VALID: begin
-                    // Output the data
-                    if (rd_is_status) begin
-                        s_rdata <= status_data;  // Use live status for freshness
-                    end else begin
-                        s_rdata <= ram_rd_data;
-                    end
-                    s_rvalid <= 1;
-                    
-                    if (s_rready) begin
+                    // Output the data - set rdata and rvalid
+                    if (!s_rvalid) begin
+                        // First cycle in RD_VALID: set up data and valid
+                        if (rd_is_status) begin
+                            s_rdata <= status_data;  // Use live status for freshness
+                        end else begin
+                            s_rdata <= ram_rd_data;
+                        end
+                        s_rvalid <= 1;
+                    end else if (s_rready) begin
+                        // rvalid is high and rready received - complete handshake
                         s_rvalid <= 0;
                         rd_state <= RD_IDLE;
                     end
