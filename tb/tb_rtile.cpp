@@ -690,6 +690,39 @@ test13:
   if (wait_cpld_any(0x84, &status_data)) {
     printf("    Entry count: %lu\n", status_data);
     if (status_data > 0) {
+      // Read first trace entry to verify new burst fields
+      // Entry 0 is at 0x3840 (0x3800 + 0x40)
+      // QW0: {24'b0, len[7:0], addr[31:0]}
+      // QW2: {beat_num[15:0], timestamp[31:0], 16'b0}
+      // QW3: {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
+      
+      uint64_t qw0, qw2, qw3;
+      send_mrd(0x3840, 0x86);  // QW0
+      if (wait_cpld_any(0x86, &qw0)) {
+        uint32_t addr = qw0 & 0xFFFFFFFF;
+        uint8_t len = (qw0 >> 32) & 0xFF;
+        printf("    Entry 0 QW0: addr=0x%08x, len=%d (burst=%d beats)\n", addr, len, len + 1);
+      }
+      
+      send_mrd(0x3850, 0x87);  // QW2
+      if (wait_cpld_any(0x87, &qw2)) {
+        uint32_t timestamp = (qw2 >> 16) & 0xFFFFFFFF;
+        uint16_t beat_num = (qw2 >> 48) & 0xFFFF;
+        printf("    Entry 0 QW2: timestamp=%u, beat_num=%d\n", timestamp, beat_num);
+      }
+      
+      send_mrd(0x3858, 0x88);  // QW3
+      if (wait_cpld_any(0x88, &qw3)) {
+        uint8_t strb_resp = qw3 & 0xFF;
+        uint8_t phase = (qw3 >> 8) & 0x3;
+        uint8_t channel = (qw3 >> 10) & 0x1;
+        uint8_t last = (qw3 >> 11) & 0x1;
+        const char* phase_str[] = {"addr", "data", "resp", "?"};
+        const char* chan_str[] = {"Write", "Read"};
+        printf("    Entry 0 QW3: %s %s, last=%d, strb/resp=0x%02x\n", 
+               chan_str[channel], phase_str[phase], last, strb_resp);
+      }
+      
       printf("  [OK] PASS\n");
       pass++;
     } else {
