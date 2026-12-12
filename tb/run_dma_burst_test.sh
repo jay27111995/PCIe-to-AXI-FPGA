@@ -13,7 +13,7 @@ verilator --cc --exe --build \
     --top-module tb_dma_top \
     -I../rtl \
     ../rtl/rtile_pkg.sv \
-    ../rtl/axi_ram_burst.sv \
+    ../rtl/axi_ram.sv \
     ../rtl/dma_engine.sv \
     tb_dma_top.sv \
     tb_dma_burst.cpp \
