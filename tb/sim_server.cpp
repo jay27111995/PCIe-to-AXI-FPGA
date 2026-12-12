@@ -9,9 +9,9 @@
 //   -v: verbose mode (print all transactions)
 //   -s: socket path (default: /tmp/pcie_sim.sock)
 
-#include "sim_protocol.h"
 #include "Vtop.h"
 #include "Vtop___024root.h" // For internal signals
+#include "sim_protocol.h"
 #include <verilated.h>
 
 #include <cstdio>
@@ -49,8 +49,8 @@ uint8_t next_tag =
 // DMA completion queue (completions to send to FPGA for DMA reads)
 struct DmaCpl {
   uint8_t tag;
-  uint16_t length_dw;    // Length in DWs
-  uint64_t data[4];      // Up to 4 QWs (8 DW = 32 bytes)
+  uint16_t length_dw; // Length in DWs
+  uint64_t data[4];   // Up to 4 QWs (8 DW = 32 bytes)
 };
 std::vector<DmaCpl> dma_cpl_queue;
 
@@ -70,7 +70,8 @@ void tick() {
     uint16_t length_dw = dw0 & 0x3FF;  // Length in DWs
     int num_qws = (length_dw + 1) / 2; // Number of 64-bit words
 
-    if (fmt == 0b001 && type == 0b00000) { // MRd64 (DMA read from host, variable length)
+    if (fmt == 0b001 &&
+        type == 0b00000) { // MRd64 (DMA read from host, variable length)
       uint8_t tag = (dut->tx_st_hdr[2] >> 8) & 0xFF;
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
@@ -83,13 +84,16 @@ void tick() {
       }
       dma_cpl_queue.push_back(cpl);
       if (verbose)
-        printf("  [SIM] DMA MRd64: addr=0x%lx tag=0x%02x len=%d DW\n", addr, tag, length_dw);
-    } else if (fmt == 0b011 && type == 0b00000) { // MWr64 (DMA write to host, variable length)
+        printf("  [SIM] DMA MRd64: addr=0x%lx tag=0x%02x len=%d DW\n", addr,
+               tag, length_dw);
+    } else if (fmt == 0b011 &&
+               type == 0b00000) { // MWr64 (DMA write to host, variable length)
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
       // Write multiple QWs from tx_st_data
       for (int i = 0; i < num_qws && i < 4; i++) {
-        uint64_t data = ((uint64_t)dut->tx_st_data[i*2 + 1] << 32) | dut->tx_st_data[i*2];
+        uint64_t data = ((uint64_t)dut->tx_st_data[i * 2 + 1] << 32) |
+                        dut->tx_st_data[i * 2];
         host_mem[addr + i * 8] = data;
       }
       if (verbose)
@@ -122,8 +126,8 @@ void tick() {
     dut->rx_st_hdr[0] = 0;
     // Pack data QWs into rx_st_data (256 bits = 4 QWs)
     for (int i = 0; i < 4; i++) {
-      dut->rx_st_data[i*2] = cpl.data[i] & 0xFFFFFFFF;
-      dut->rx_st_data[i*2 + 1] = (cpl.data[i] >> 32) & 0xFFFFFFFF;
+      dut->rx_st_data[i * 2] = cpl.data[i] & 0xFFFFFFFF;
+      dut->rx_st_data[i * 2 + 1] = (cpl.data[i] >> 32) & 0xFFFFFFFF;
     }
     dut->rx_st_sop = 1;
     dut->rx_st_eop = 1;
