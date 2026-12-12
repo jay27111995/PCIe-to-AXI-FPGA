@@ -259,6 +259,62 @@ int main(int argc, char **argv) {
     }
     
     //-------------------------------------------------------------------------
+    // Test 6: Burst 2 beats (16 bytes)
+    //-------------------------------------------------------------------------
+    printf("Test 6: Burst 2 beats (16 bytes)... ");
+    uint64_t wr2[2] = {0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL};
+    uint64_t rd2[2];
+    axi_write_burst(0x500, wr2, 2);
+    axi_read_burst(0x500, rd2, 2);
+    if (rd2[0] == wr2[0] && rd2[1] == wr2[1]) {
+        printf("\033[32mPASS\033[0m\n");
+        pass++;
+    } else {
+        printf("\033[31mFAIL\033[0m\n");
+        fail++;
+    }
+    
+    //-------------------------------------------------------------------------
+    // Test 7: Burst 3 beats (24 bytes - odd number)
+    //-------------------------------------------------------------------------
+    printf("Test 7: Burst 3 beats (24 bytes)... ");
+    uint64_t wr3[3] = {0x1111111111111111ULL, 0x2222222222222222ULL, 0x3333333333333333ULL};
+    uint64_t rd3[3];
+    axi_write_burst(0x600, wr3, 3);
+    axi_read_burst(0x600, rd3, 3);
+    ok = true;
+    for (int i = 0; i < 3; i++) {
+        if (rd3[i] != wr3[i]) { ok = false; break; }
+    }
+    if (ok) {
+        printf("\033[32mPASS\033[0m\n");
+        pass++;
+    } else {
+        printf("\033[31mFAIL\033[0m\n");
+        fail++;
+    }
+    
+    //-------------------------------------------------------------------------
+    // Test 8: Max burst (256 beats = 2KB - if supported)
+    //-------------------------------------------------------------------------
+    printf("Test 8: Burst 32 beats (256 bytes)... ");
+    uint64_t wr32[32], rd32[32];
+    for (int i = 0; i < 32; i++) wr32[i] = 0xDEAD000000000000ULL | i;
+    axi_write_burst(0x700, wr32, 32);
+    axi_read_burst(0x700, rd32, 32);
+    ok = true;
+    for (int i = 0; i < 32; i++) {
+        if (rd32[i] != wr32[i]) { ok = false; break; }
+    }
+    if (ok) {
+        printf("\033[32mPASS\033[0m\n");
+        pass++;
+    } else {
+        printf("\033[31mFAIL\033[0m\n");
+        fail++;
+    }
+
+    //-------------------------------------------------------------------------
     printf("\n=== Results: %d passed, %d failed ===\n", pass, fail);
     
     delete dut;
