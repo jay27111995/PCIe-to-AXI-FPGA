@@ -49,7 +49,8 @@ uint8_t next_tag =
 // DMA completion queue (completions to send to FPGA for DMA reads)
 struct DmaCpl {
   uint8_t tag;
-  uint64_t data;
+  uint16_t length_dw;    // Length in DWs
+  uint64_t data[4];      // Up to 4 QWs (8 DW = 32 bytes)
 };
 std::vector<DmaCpl> dma_cpl_queue;
 
@@ -66,24 +67,33 @@ void tick() {
     uint32_t dw0 = dut->tx_st_hdr[3];
     uint8_t fmt = (dw0 >> 29) & 0x7;
     uint8_t type = (dw0 >> 24) & 0x1F;
+    uint16_t length_dw = dw0 & 0x3FF;  // Length in DWs
+    int num_qws = (length_dw + 1) / 2; // Number of 64-bit words
 
-    if (fmt == 0b001 && type == 0b00000) { // MRd64 (DMA read from host)
+    if (fmt == 0b001 && type == 0b00000) { // MRd64 (DMA read from host, variable length)
       uint8_t tag = (dut->tx_st_hdr[2] >> 8) & 0xFF;
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
-      uint64_t data = host_mem.count(addr) ? host_mem[addr] : 0;
-      // Queue completion to send back to FPGA
-      dma_cpl_queue.push_back({tag, data});
+      // Queue completion with multiple QWs
+      DmaCpl cpl;
+      cpl.tag = tag;
+      cpl.length_dw = length_dw;
+      for (int i = 0; i < num_qws && i < 4; i++) {
+        cpl.data[i] = host_mem.count(addr + i * 8) ? host_mem[addr + i * 8] : 0;
+      }
+      dma_cpl_queue.push_back(cpl);
       if (verbose)
-        printf("  [SIM] DMA MRd64: addr=0x%lx tag=0x%02x -> data=0x%lx\n", addr,
-               tag, data);
-    } else if (fmt == 0b011 && type == 0b00000) { // MWr64 (DMA write to host)
+        printf("  [SIM] DMA MRd64: addr=0x%lx tag=0x%02x len=%d DW\n", addr, tag, length_dw);
+    } else if (fmt == 0b011 && type == 0b00000) { // MWr64 (DMA write to host, variable length)
       uint64_t addr =
           ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
-      uint64_t data = ((uint64_t)dut->tx_st_data[1] << 32) | dut->tx_st_data[0];
-      host_mem[addr] = data;
+      // Write multiple QWs from tx_st_data
+      for (int i = 0; i < num_qws && i < 4; i++) {
+        uint64_t data = ((uint64_t)dut->tx_st_data[i*2 + 1] << 32) | dut->tx_st_data[i*2];
+        host_mem[addr + i * 8] = data;
+      }
       if (verbose)
-        printf("  [SIM] DMA MWr64: addr=0x%lx <- data=0x%lx\n", addr, data);
+        printf("  [SIM] DMA MWr64: addr=0x%lx len=%d DW\n", addr, length_dw);
     } else if (fmt == 0b010 &&
                type == 0b01010) { // CplD (completion for our BAR reads)
       uint8_t tag = (dut->tx_st_hdr[1] >> 8) & 0xFF;
@@ -104,19 +114,24 @@ void tick() {
   // Send DMA completions to FPGA (respond to FPGA's MRd requests)
   if (!dma_cpl_queue.empty() && dut->rx_st_ready) {
     auto &cpl = dma_cpl_queue[0];
-    dut->rx_st_hdr[3] = (0b010 << 29) | (0b01010 << 24) | 2; // CplD, 2 DW
-    dut->rx_st_hdr[2] = (0x0100 << 16) | 8; // Completer ID, byte count
+    int byte_count = cpl.length_dw * 4;
+    // CplD header: Fmt=010, Type=01010, Length=length_dw
+    dut->rx_st_hdr[3] = (0b010 << 29) | (0b01010 << 24) | cpl.length_dw;
+    dut->rx_st_hdr[2] = (0x0100 << 16) | byte_count; // Completer ID, byte count
     dut->rx_st_hdr[1] = (0x0100 << 16) | (cpl.tag << 8); // Requester ID, tag
     dut->rx_st_hdr[0] = 0;
-    dut->rx_st_data[0] = cpl.data & 0xFFFFFFFF;
-    dut->rx_st_data[1] = (cpl.data >> 32) & 0xFFFFFFFF;
+    // Pack data QWs into rx_st_data (256 bits = 4 QWs)
+    for (int i = 0; i < 4; i++) {
+      dut->rx_st_data[i*2] = cpl.data[i] & 0xFFFFFFFF;
+      dut->rx_st_data[i*2 + 1] = (cpl.data[i] >> 32) & 0xFFFFFFFF;
+    }
     dut->rx_st_sop = 1;
     dut->rx_st_eop = 1;
     dut->rx_st_hvalid = 1;
     dut->rx_st_dvalid = 1;
     if (verbose)
-      printf("  [SIM] Sending CplD for tag 0x%02x data=0x%016lx (cycle %lu)\n",
-             cpl.tag, cpl.data, cycle);
+      printf("  [SIM] Sending CplD for tag 0x%02x len=%d DW (cycle %lu)\n",
+             cpl.tag, cpl.length_dw, cycle);
     dma_cpl_queue.erase(dma_cpl_queue.begin());
   } else if (dut->rx_st_ready) {
     // Clear RX signals when ready and no pending completions (match tb_rtile
