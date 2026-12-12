@@ -77,3 +77,7 @@ See [Performance](docs/performance.md) for detailed measurements and benchmarks.
 ## License
 
 MIT
+
+## Acknowledgments
+
+This project was developed with assistance from AI (Claude/Kiro). The code, architecture, and documentation were created through human-AI collaboration.
