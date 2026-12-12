@@ -431,9 +431,10 @@ module dma_h2c (
 
                 RD_ADDR: begin
                     m_host_araddr <= cur_host;
-                    m_host_arlen <= cur_burst_len - 1;  // AXI: len = beats - 1
+                    // Note: Bridge doesn't support burst yet, force single beat
+                    m_host_arlen <= 0;  // Single beat
                     m_host_arvalid <= 1;
-                    beats_to_read <= cur_burst_len;
+                    beats_to_read <= 1;  // Only 1 beat per transaction
                     
                     if (m_host_arvalid && m_host_arready) begin
                         m_host_arvalid <= 0;
@@ -449,10 +450,15 @@ module dma_h2c (
                         buf_wr_ptr <= buf_wr_ptr + 1;
                         beats_buffered <= beats_buffered + 1;
                         beats_to_read <= beats_to_read - 1;
+                        m_host_rready <= 0;
                         
-                        if (m_host_rlast || beats_to_read == 1) begin
-                            m_host_rready <= 0;
+                        // With single-beat host reads, check if we have enough in buffer
+                        if (beats_buffered + 1 >= cur_burst_len) begin
                             state <= WR_ADDR;
+                        end else begin
+                            // Need more data from host, go back to RD_ADDR
+                            cur_host <= cur_host + 8;  // Next 8 bytes
+                            state <= RD_ADDR;
                         end
                     end
                 end
@@ -669,51 +675,50 @@ module dma_c2h (
 
                 WR_ADDR: begin
                     m_host_awaddr <= cur_host;
-                    m_host_awlen <= cur_burst_len - 1;
+                    // Note: Bridge doesn't support burst yet, force single beat
+                    m_host_awlen <= 0;  // Single beat
                     m_host_awvalid <= 1;
-                    beats_to_write <= cur_burst_len;
-                    buf_rd_ptr <= 0;
+                    beats_to_write <= 1;  // Only 1 beat per transaction
                     
                     if (m_host_awvalid && m_host_awready) begin
                         m_host_awvalid <= 0;
-                        m_host_wdata <= data_buf[0];
+                        m_host_wdata <= data_buf[buf_rd_ptr];
                         m_host_wvalid <= 1;
-                        m_host_wlast <= (cur_burst_len == 1);
-                        buf_rd_ptr <= 1;
+                        m_host_wlast <= 1;  // Always last (single beat)
                         state <= WR_DATA;
                     end
                 end
 
                 WR_DATA: begin
                     if (m_host_wvalid && m_host_wready) begin
-                        beats_to_write <= beats_to_write - 1;
-                        
-                        if (m_host_wlast) begin
-                            m_host_wvalid <= 0;
-                            m_host_wlast <= 0;
-                            m_host_bready <= 1;
-                            state <= WR_RESP;
-                        end else begin
-                            m_host_wdata <= data_buf[buf_rd_ptr];
-                            buf_rd_ptr <= buf_rd_ptr + 1;
-                            m_host_wlast <= (beats_to_write == 2);
-                        end
+                        m_host_wvalid <= 0;
+                        m_host_wlast <= 0;
+                        m_host_bready <= 1;
+                        state <= WR_RESP;
                     end
                 end
 
                 WR_RESP: begin
                     if (m_host_bvalid && m_host_bready) begin
                         m_host_bready <= 0;
+                        buf_rd_ptr <= buf_rd_ptr + 1;
+                        cur_host <= cur_host + 8;  // 8 bytes per beat
                         
-                        // Update pointers - bytes_transferred = cur_burst_len * 8
-                        cur_host <= cur_host + ({24'b0, cur_burst_len} << 3);
-                        cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
-                        
-                        if (bytes_left <= ({24'b0, cur_burst_len} << 3))
-                            state <= DONE_STATE;
-                        else begin
-                            bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
-                            state <= CALC_BURST;
+                        // Check if more beats in buffer to write
+                        if (buf_rd_ptr + 1 < buf_wr_ptr) begin
+                            // More data in buffer, go back to WR_ADDR
+                            state <= WR_ADDR;
+                        end else begin
+                            // Buffer empty, update counters and check if done
+                            // bytes_transferred = cur_burst_len * 8
+                            cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
+                            
+                            if (bytes_left <= ({24'b0, cur_burst_len} << 3))
+                                state <= DONE_STATE;
+                            else begin
+                                bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
+                                state <= CALC_BURST;
+                            end
                         end
                     end
                 end
