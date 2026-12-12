@@ -16,6 +16,8 @@ Performance measurements, analysis, and optimization roadmap for the PCIe-AXI br
 
 ## Hardware Measurements (Agilex 7 @ 500 MHz)
 
+**Build:** 0x0D (commit 9e183aa)
+
 **Measurement methodology:**
 - **Wall clock**: `clock_gettime(CLOCK_MONOTONIC)` on host, averaged over 1000 iterations. Measures total time including software overhead, PCIe traversal, and FPGA processing.
 - **FPGA internal**: Sniffer timestamp deltas (500 MHz clock = 2 ns resolution). Measures only FPGA-side processing.
