@@ -78,6 +78,7 @@ module axi_sniffer #(
 );
 
     localparam PTR_W = $clog2(DEPTH);
+    localparam RAM_ADDR_W = PTR_W + 2;  // Entry index + QW index
 
     //=========================================================================
     // State registers
@@ -101,9 +102,20 @@ module axi_sniffer #(
     logic [15:0] rd_beat_num;      // Current read beat number
 
     //=========================================================================
-    // Trace RAM: 64 entries x 4 QWs = 256 x 64-bit words
+    // Trace RAM: DEPTH entries x 4 QWs = DEPTH*4 x 64-bit words
+    // Use M20K block RAM for timing closure at high depths
     //=========================================================================
+    (* ramstyle = "M20K" *)
     logic [63:0] trace_ram [0:DEPTH*4-1];
+
+    // Block RAM read port - registered address and data
+    logic [RAM_ADDR_W-1:0] ram_rd_addr;
+    logic [63:0] ram_rd_data;
+
+    // Synchronous read for block RAM inference
+    always_ff @(posedge clk) begin
+        ram_rd_data <= trace_ram[ram_rd_addr];
+    end
 
     //=========================================================================
     // AXI Transaction Detection
@@ -291,56 +303,97 @@ module axi_sniffer #(
     assign s_bvalid = wr_pending;
 
     //=========================================================================
-    // Read logic
+    // Read logic - 2-cycle pipelined read for block RAM
+    //
+    // Cycle 0: Accept AR, latch address, start RAM read
+    // Cycle 1: RAM data available, select between RAM and status regs
+    // Cycle 2: Drive s_rdata and s_rvalid
     //=========================================================================
-    logic [63:0] rdata_next;
-    logic rd_pending;
-    logic [12:0] rd_addr;
+    typedef enum logic [1:0] {
+        RD_IDLE,
+        RD_RAM_WAIT,    // Waiting for block RAM read
+        RD_VALID        // Data valid on s_rdata
+    } rd_state_e;
+
+    rd_state_e rd_state;
+    logic [12:0] rd_addr_r;         // Registered read address
+    logic rd_is_status;             // 1 = status reg, 0 = trace RAM
+    logic [63:0] status_data_r;     // Registered status data
+
+    // Calculate RAM address from AXI address
+    // Entry N at 0x040 + N*0x20, QW M at offset M*8
+    wire [RAM_ADDR_W-1:0] calc_ram_addr = {PTR_W'((s_araddr - 13'h040) >> 5), s_araddr[4:3]};
+
+    // Status register read (combinational, available immediately)
+    logic [63:0] status_data;
+    always_comb begin
+        status_data = 64'b0;
+        case (rd_addr_r[5:3])
+            3'd0: status_data = {62'b0, full, running};                    // 0x000
+            3'd1: status_data = {{(58-PTR_W){1'b0}}, write_ptr};           // 0x008
+            3'd2: status_data = {{(57-PTR_W){1'b0}}, entry_count};         // 0x010
+            3'd3: status_data = {32'b0, aw_count};                         // 0x018
+            3'd4: status_data = {32'b0, ar_count};                         // 0x020
+            3'd5: status_data = {32'b0, global_timestamp};                 // 0x028
+            default: status_data = 64'b0;
+        endcase
+    end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rd_pending <= 0;
-            rd_addr <= 0;
+            rd_state <= RD_IDLE;
+            rd_addr_r <= 0;
+            rd_is_status <= 0;
+            status_data_r <= 0;
+            ram_rd_addr <= 0;
             s_rdata <= 0;
             s_rvalid <= 0;
         end else begin
-            if (s_arvalid && s_arready) begin
-                rd_pending <= 1;
-                rd_addr <= s_araddr;
-            end else if (rd_pending && !s_rvalid) begin
-                s_rdata <= rdata_next;
-                s_rvalid <= 1;
-                rd_pending <= 0;
-            end else if (s_rvalid && s_rready) begin
-                s_rvalid <= 0;
-            end
-        end
-    end
-    assign s_arready = !rd_pending && !s_rvalid;
+            case (rd_state)
+                RD_IDLE: begin
+                    s_rvalid <= 0;
+                    if (s_arvalid && s_arready) begin
+                        rd_addr_r <= s_araddr;
+                        rd_is_status <= (s_araddr < 13'h040);
+                        
+                        if (s_araddr < 13'h040) begin
+                            // Status register - can respond next cycle
+                            rd_state <= RD_VALID;
+                        end else begin
+                            // Trace RAM - need to wait for block RAM read
+                            ram_rd_addr <= calc_ram_addr;
+                            rd_state <= RD_RAM_WAIT;
+                        end
+                    end
+                end
 
-    // Read data mux
-    always_comb begin
-        rdata_next = 64'hDEAD_0002;  // Default for debug
+                RD_RAM_WAIT: begin
+                    // Block RAM read completes this cycle, data in ram_rd_data
+                    // Also capture status data in case we need it
+                    status_data_r <= status_data;
+                    rd_state <= RD_VALID;
+                end
 
-        if (rd_addr < 13'h040) begin
-            // Status registers 0x000-0x03F
-            case (rd_addr[5:3])
-                3'd0: rdata_next = {62'b0, full, running};                    // 0x000
-                3'd1: rdata_next = {{(58-PTR_W){1'b0}}, write_ptr};           // 0x008
-                3'd2: rdata_next = {{(57-PTR_W){1'b0}}, entry_count};         // 0x010
-                3'd3: rdata_next = {32'b0, aw_count};                         // 0x018
-                3'd4: rdata_next = {32'b0, ar_count};                         // 0x020
-                3'd5: rdata_next = {32'b0, global_timestamp};                 // 0x028
-                default: rdata_next = 64'b0;
+                RD_VALID: begin
+                    // Output the data
+                    if (rd_is_status) begin
+                        s_rdata <= status_data;  // Use live status for freshness
+                    end else begin
+                        s_rdata <= ram_rd_data;
+                    end
+                    s_rvalid <= 1;
+                    
+                    if (s_rready) begin
+                        s_rvalid <= 0;
+                        rd_state <= RD_IDLE;
+                    end
+                end
+
+                default: rd_state <= RD_IDLE;
             endcase
-        end else begin
-            // Trace RAM 0x040+
-            // Entry N at 0x040 + N*0x20, QW M at offset M*8
-            // Calculate: entry_idx = (addr - 0x40) >> 5, qw_idx = (addr >> 3) & 3
-            if (rd_addr >= 13'h040) begin
-                rdata_next = trace_ram[{PTR_W'((rd_addr - 13'h040) >> 5), rd_addr[4:3]}];
-            end
         end
     end
+
+    assign s_arready = (rd_state == RD_IDLE);
 
 endmodule
