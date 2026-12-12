@@ -674,28 +674,26 @@ module dma_c2h (
                 end
 
                 WR_ADDR: begin
+                    // Assert AW and W together (bridge expects both simultaneously)
                     m_host_awaddr <= cur_host;
-                    // Note: Bridge doesn't support burst yet, force single beat
-                    m_host_awlen <= 0;  // Single beat
+                    m_host_awlen <= 0;  // Single beat (bridge doesn't support burst)
                     m_host_awvalid <= 1;
-                    beats_to_write <= 1;  // Only 1 beat per transaction
+                    m_host_wdata <= data_buf[buf_rd_ptr];
+                    m_host_wvalid <= 1;
+                    m_host_wlast <= 1;
                     
-                    if (m_host_awvalid && m_host_awready) begin
+                    if (m_host_awvalid && m_host_awready && m_host_wvalid && m_host_wready) begin
                         m_host_awvalid <= 0;
-                        m_host_wdata <= data_buf[buf_rd_ptr];
-                        m_host_wvalid <= 1;
-                        m_host_wlast <= 1;  // Always last (single beat)
-                        state <= WR_DATA;
-                    end
-                end
-
-                WR_DATA: begin
-                    if (m_host_wvalid && m_host_wready) begin
                         m_host_wvalid <= 0;
                         m_host_wlast <= 0;
                         m_host_bready <= 1;
                         state <= WR_RESP;
                     end
+                end
+
+                WR_DATA: begin
+                    // Unused now - kept for compatibility
+                    state <= WR_RESP;
                 end
 
                 WR_RESP: begin
