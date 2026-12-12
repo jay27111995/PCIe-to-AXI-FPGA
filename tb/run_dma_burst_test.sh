@@ -10,12 +10,12 @@ rm -rf obj_dir_dma_burst
 
 verilator --cc --exe --build \
     -Wno-fatal -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-WIDTHTRUNC \
-    --top-module tb_dma_burst_top \
+    --top-module tb_dma_top \
     -I../rtl \
     ../rtl/rtile_pkg.sv \
     ../rtl/axi_ram_burst.sv \
-    ../rtl/dma_engine_burst.sv \
-    tb_dma_burst_top.sv \
+    ../rtl/dma_engine.sv \
+    tb_dma_top.sv \
     tb_dma_burst.cpp \
     -CFLAGS "-std=c++17" \
     --Mdir obj_dir_dma_burst \

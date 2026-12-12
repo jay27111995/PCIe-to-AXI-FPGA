@@ -1,5 +1,8 @@
 //-----------------------------------------------------------------------------
-// dma_engine.sv - DMA controller with separate H2C and C2H engines
+// dma_engine_burst.sv - DMA controller with burst support
+//
+// Supports configurable burst lengths for higher throughput.
+// Default burst: 8 beats = 64 bytes (1 cache line)
 //
 // Register Map (AXI slave):
 //   0x00: ctrl       - [0]=start, [1]=dir (0=H2C, 1=C2H), [2]=irq_en
@@ -7,585 +10,720 @@
 //   0x10: host_addr  - 64-bit host memory address
 //   0x18: local_addr - 32-bit local RAM address
 //   0x20: length     - bytes to transfer
+//   0x28: burst_len  - burst length in beats (1-16, default 8)
 //-----------------------------------------------------------------------------
 module dma_engine
     import rtile_pkg::*;
-    (input logic clk,
-     input logic rst_n,
+#(
+    parameter int DEFAULT_BURST_LEN = 8  // 8 beats = 64 bytes
+)(
+    input logic clk,
+    input logic rst_n,
 
-     // AXI Slave - config registers
-     input logic [31 : 0] s_axi_awaddr,
-     input logic s_axi_awvalid,
-     output logic s_axi_awready,
-     input logic [63 : 0] s_axi_wdata,
-     input logic [7 : 0] s_axi_wstrb,
-     input logic s_axi_wvalid,
-     output logic s_axi_wready,
-     output logic [1 : 0] s_axi_bresp,
-     output logic s_axi_bvalid,
-     input logic s_axi_bready,
-     input logic [31 : 0] s_axi_araddr,
-     input logic s_axi_arvalid,
-     output logic s_axi_arready,
-     output logic [63 : 0] s_axi_rdata,
-     output logic [1 : 0] s_axi_rresp,
-     output logic s_axi_rvalid,
-     input logic s_axi_rready,
+    // AXI Slave - config registers (unchanged interface)
+    input  logic [31:0]  s_axi_awaddr,
+    input  logic         s_axi_awvalid,
+    output logic         s_axi_awready,
+    input  logic [63:0]  s_axi_wdata,
+    input  logic [7:0]   s_axi_wstrb,
+    input  logic         s_axi_wvalid,
+    output logic         s_axi_wready,
+    output logic [1:0]   s_axi_bresp,
+    output logic         s_axi_bvalid,
+    input  logic         s_axi_bready,
+    input  logic [31:0]  s_axi_araddr,
+    input  logic         s_axi_arvalid,
+    output logic         s_axi_arready,
+    output logic [63:0]  s_axi_rdata,
+    output logic [1:0]   s_axi_rresp,
+    output logic         s_axi_rvalid,
+    input  logic         s_axi_rready,
 
-     // AXI Master - local RAM
-     output logic [31 : 0] m_local_awaddr,
-     output logic m_local_awvalid,
-     input logic m_local_awready,
-     output logic [63 : 0] m_local_wdata,
-     output logic [7 : 0] m_local_wstrb,
-     output logic m_local_wvalid,
-     input logic m_local_wready,
-     input logic [1 : 0] m_local_bresp,
-     input logic m_local_bvalid,
-     output logic m_local_bready,
-     output logic [31 : 0] m_local_araddr,
-     output logic m_local_arvalid,
-     input logic m_local_arready,
-     input logic [63 : 0] m_local_rdata,
-     input logic [1 : 0] m_local_rresp,
-     input logic m_local_rvalid,
-     output logic m_local_rready,
+    // AXI4 Master - local RAM (with burst support)
+    output logic [31:0]  m_local_awaddr,
+    output logic [7:0]   m_local_awlen,
+    output logic [2:0]   m_local_awsize,
+    output logic [1:0]   m_local_awburst,
+    output logic         m_local_awvalid,
+    input  logic         m_local_awready,
+    output logic [63:0]  m_local_wdata,
+    output logic [7:0]   m_local_wstrb,
+    output logic         m_local_wlast,
+    output logic         m_local_wvalid,
+    input  logic         m_local_wready,
+    input  logic [1:0]   m_local_bresp,
+    input  logic         m_local_bvalid,
+    output logic         m_local_bready,
+    output logic [31:0]  m_local_araddr,
+    output logic [7:0]   m_local_arlen,
+    output logic [2:0]   m_local_arsize,
+    output logic [1:0]   m_local_arburst,
+    output logic         m_local_arvalid,
+    input  logic         m_local_arready,
+    input  logic [63:0]  m_local_rdata,
+    input  logic [1:0]   m_local_rresp,
+    input  logic         m_local_rlast,
+    input  logic         m_local_rvalid,
+    output logic         m_local_rready,
 
-     // AXI Master - host memory (via PCIe)
-     output logic [63 : 0] m_host_awaddr,
-     output logic m_host_awvalid,
-     input logic m_host_awready,
-     output logic [63 : 0] m_host_wdata,
-     output logic [7 : 0] m_host_wstrb,
-     output logic m_host_wvalid,
-     input logic m_host_wready,
-     input logic [1 : 0] m_host_bresp,
-     input logic m_host_bvalid,
-     output logic m_host_bready,
-     output logic [63 : 0] m_host_araddr,
-     output logic m_host_arvalid,
-     input logic m_host_arready,
-     input logic [63 : 0] m_host_rdata,
-     input logic [1 : 0] m_host_rresp,
-     input logic m_host_rvalid,
-     output logic m_host_rready,
+    // AXI4 Master - host memory (with burst support)
+    output logic [63:0]  m_host_awaddr,
+    output logic [7:0]   m_host_awlen,
+    output logic [2:0]   m_host_awsize,
+    output logic [1:0]   m_host_awburst,
+    output logic         m_host_awvalid,
+    input  logic         m_host_awready,
+    output logic [63:0]  m_host_wdata,
+    output logic [7:0]   m_host_wstrb,
+    output logic         m_host_wlast,
+    output logic         m_host_wvalid,
+    input  logic         m_host_wready,
+    input  logic [1:0]   m_host_bresp,
+    input  logic         m_host_bvalid,
+    output logic         m_host_bready,
+    output logic [63:0]  m_host_araddr,
+    output logic [7:0]   m_host_arlen,
+    output logic [2:0]   m_host_arsize,
+    output logic [1:0]   m_host_arburst,
+    output logic         m_host_arvalid,
+    input  logic         m_host_arready,
+    input  logic [63:0]  m_host_rdata,
+    input  logic [1:0]   m_host_rresp,
+    input  logic         m_host_rlast,
+    input  logic         m_host_rvalid,
+    output logic         m_host_rready,
 
-     // Interrupt request (directly generates PCIe MWr TLP)
-     output logic irq_req);
+    // Interrupt request
+    output logic irq_req
+);
 
-  //=========================================================================
-  // Config Registers
-  //=========================================================================
-  logic [31 : 0] ctrl_reg, status_reg;
-  logic [63 : 0] host_addr;
-  logic [31 : 0] local_addr, length_reg;
+    //=========================================================================
+    // Config Registers
+    //=========================================================================
+    logic [31:0] ctrl_reg, status_reg;
+    logic [63:0] host_addr;
+    logic [31:0] local_addr, length_reg;
+    logic [7:0]  burst_len_reg;  // Configurable burst length
 
-  wire start = ctrl_reg[0];
-  wire dir = ctrl_reg[1]; // 0=H2C, 1=C2H
-  wire irq_en = ctrl_reg[2];
+    wire start = ctrl_reg[0];
+    wire dir = ctrl_reg[1];     // 0=H2C, 1=C2H
+    wire irq_en = ctrl_reg[2];
 
-  // Engine status
-  logic h2c_busy, h2c_done;
-  logic c2h_busy, c2h_done;
-  wire busy = h2c_busy | c2h_busy;
-  wire done = h2c_done | c2h_done;
+    // Engine status
+    logic h2c_busy, h2c_done;
+    logic c2h_busy, c2h_done;
+    wire busy = h2c_busy | c2h_busy;
+    wire done = h2c_done | c2h_done;
 
-  // Latch done status so host can read it
-  // Cleared when host reads status register (at address 0x08)
-  logic done_latch;
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      done_latch <= 0;
-    end else begin
-      if (done && !done_latch)
-        done_latch <= 1; // Latch done on rising edge
-      else if (s_axi_arvalid && s_axi_arready && s_axi_araddr[7 : 0] == 8'h08)
-        done_latch <= 0; // Clear when status is read
+    // Latch done status
+    logic done_latch;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            done_latch <= 0;
+        end else begin
+            if (done && !done_latch)
+                done_latch <= 1;
+            else if (s_axi_arvalid && s_axi_arready && s_axi_araddr[7:0] == 8'h08)
+                done_latch <= 0;
+        end
     end
-  end
 
-  always_comb begin
-    status_reg = {30'b0, done_latch, busy};
-  end
-
-  // Register write
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      ctrl_reg <= 0;
-      host_addr <= 0;
-      local_addr <= 0;
-      length_reg <= 0;
-      s_axi_awready <= 1;
-      s_axi_wready <= 1;
-      s_axi_bvalid <= 0;
-      s_axi_bresp <= AXI_OKAY;
-    end else begin
-      // Auto-clear start when engine accepts
-      if (start && !busy)
-        ctrl_reg[0] <= 0;
-
-      if (s_axi_awvalid && s_axi_wvalid && s_axi_awready) begin
-        case (s_axi_awaddr[7 : 0])
-          8'h00:
-            ctrl_reg <= s_axi_wdata[31 : 0];
-          8'h10:
-            host_addr <= s_axi_wdata;
-          8'h18:
-            local_addr <= s_axi_wdata[31 : 0];
-          8'h20:
-            length_reg <= s_axi_wdata[31 : 0];
-        endcase
-        s_axi_awready <= 0;
-        s_axi_wready <= 0;
-        s_axi_bvalid <= 1;
-      end
-
-      if (s_axi_bvalid && s_axi_bready) begin
-        s_axi_bvalid <= 0;
-        s_axi_awready <= 1;
-        s_axi_wready <= 1;
-      end
+    always_comb begin
+        status_reg = {30'b0, done_latch, busy};
     end
-  end
 
-  // Register read
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      s_axi_arready <= 1;
-      s_axi_rvalid <= 0;
-      s_axi_rresp <= AXI_OKAY;
-      s_axi_rdata <= 0;
-    end else begin
-      if (s_axi_arvalid && s_axi_arready) begin
-        case (s_axi_araddr[7 : 0])
-          8'h00:
-            s_axi_rdata <= {32'b0, ctrl_reg};
-          8'h08:
-            s_axi_rdata <= {32'b0, status_reg};
-          8'h10:
-            s_axi_rdata <= host_addr;
-          8'h18:
-            s_axi_rdata <= {32'b0, local_addr};
-          8'h20:
-            s_axi_rdata <= {32'b0, length_reg};
-          default:
-            s_axi_rdata <= 64'hDEAD_DEAD;
-        endcase
-        s_axi_arready <= 0;
-        s_axi_rvalid <= 1;
-      end
+    // Register write
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ctrl_reg <= 0;
+            host_addr <= 0;
+            local_addr <= 0;
+            length_reg <= 0;
+            burst_len_reg <= DEFAULT_BURST_LEN;
+            s_axi_awready <= 1;
+            s_axi_wready <= 1;
+            s_axi_bvalid <= 0;
+            s_axi_bresp <= AXI_OKAY;
+        end else begin
+            if (start && !busy)
+                ctrl_reg[0] <= 0;
 
-      if (s_axi_rvalid && s_axi_rready) begin
-        s_axi_rvalid <= 0;
-        s_axi_arready <= 1;
-      end
+            if (s_axi_awvalid && s_axi_wvalid && s_axi_awready) begin
+                case (s_axi_awaddr[7:0])
+                    8'h00: ctrl_reg <= s_axi_wdata[31:0];
+                    8'h10: host_addr <= s_axi_wdata;
+                    8'h18: local_addr <= s_axi_wdata[31:0];
+                    8'h20: length_reg <= s_axi_wdata[31:0];
+                    8'h28: burst_len_reg <= (s_axi_wdata[7:0] == 0) ? 8'd1 : 
+                                            (s_axi_wdata[7:0] > 16) ? 8'd16 : s_axi_wdata[7:0];
+                endcase
+                s_axi_awready <= 0;
+                s_axi_wready <= 0;
+                s_axi_bvalid <= 1;
+            end
+
+            if (s_axi_bvalid && s_axi_bready) begin
+                s_axi_bvalid <= 0;
+                s_axi_awready <= 1;
+                s_axi_wready <= 1;
+            end
+        end
     end
-  end
 
-  //=========================================================================
-  // Interrupt Request - pulse when DMA completes and irq_en is set
-  // PCIe layer converts this to MSI-X TLP
-  //=========================================================================
-  logic done_r;
+    // Register read
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            s_axi_arready <= 1;
+            s_axi_rvalid <= 0;
+            s_axi_rresp <= AXI_OKAY;
+            s_axi_rdata <= 0;
+        end else begin
+            if (s_axi_arvalid && s_axi_arready) begin
+                case (s_axi_araddr[7:0])
+                    8'h00: s_axi_rdata <= {32'b0, ctrl_reg};
+                    8'h08: s_axi_rdata <= {32'b0, status_reg};
+                    8'h10: s_axi_rdata <= host_addr;
+                    8'h18: s_axi_rdata <= {32'b0, local_addr};
+                    8'h20: s_axi_rdata <= {32'b0, length_reg};
+                    8'h28: s_axi_rdata <= {56'b0, burst_len_reg};
+                    default: s_axi_rdata <= 64'hDEAD_DEAD;
+                endcase
+                s_axi_arready <= 0;
+                s_axi_rvalid <= 1;
+            end
 
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      irq_req <= 0;
-      done_r <= 0;
-    end else begin
-      done_r <= done;
-      // Rising edge of done + irq enabled
-      irq_req <= done && !done_r && irq_en;
+            if (s_axi_rvalid && s_axi_rready) begin
+                s_axi_rvalid <= 0;
+                s_axi_arready <= 1;
+            end
+        end
     end
-  end
 
-  //=========================================================================
-  // H2C and C2H internal signals
-  //=========================================================================
-  // H2C: reads host, writes local
-  logic [63 : 0] h2c_host_araddr;
-  logic h2c_host_arvalid, h2c_host_rready;
-  logic [31 : 0] h2c_local_awaddr;
-  logic h2c_local_awvalid, h2c_local_wvalid, h2c_local_bready;
-  logic [63 : 0] h2c_local_wdata;
-  logic [7 : 0] h2c_local_wstrb;
+    //=========================================================================
+    // Interrupt Request
+    //=========================================================================
+    logic done_r;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            irq_req <= 0;
+            done_r <= 0;
+        end else begin
+            done_r <= done;
+            irq_req <= done && !done_r && irq_en;
+        end
+    end
 
-  // C2H: reads local, writes host
-  logic [31 : 0] c2h_local_araddr;
-  logic c2h_local_arvalid, c2h_local_rready;
-  logic [63 : 0] c2h_host_awaddr;
-  logic c2h_host_awvalid, c2h_host_wvalid, c2h_host_bready;
-  logic [63 : 0] c2h_host_wdata;
-  logic [7 : 0] c2h_host_wstrb;
+    //=========================================================================
+    // H2C Engine with Burst Support
+    //=========================================================================
+    dma_h2c u_h2c (
+        .clk,
+        .rst_n,
+        .start(start && !dir && !busy),
+        .host_addr,
+        .local_addr,
+        .length(length_reg),
+        .burst_len(burst_len_reg),
+        .busy(h2c_busy),
+        .done(h2c_done),
+        // Host read (AXI4)
+        .m_host_araddr,
+        .m_host_arlen,
+        .m_host_arsize,
+        .m_host_arburst,
+        .m_host_arvalid,
+        .m_host_arready,
+        .m_host_rdata,
+        .m_host_rresp,
+        .m_host_rlast,
+        .m_host_rvalid,
+        .m_host_rready,
+        // Local write (AXI4)
+        .m_local_awaddr,
+        .m_local_awlen,
+        .m_local_awsize,
+        .m_local_awburst,
+        .m_local_awvalid,
+        .m_local_awready,
+        .m_local_wdata,
+        .m_local_wstrb,
+        .m_local_wlast,
+        .m_local_wvalid,
+        .m_local_wready,
+        .m_local_bresp,
+        .m_local_bvalid,
+        .m_local_bready
+    );
 
-  //=========================================================================
-  // Port muxing - only one engine active at a time
-  //=========================================================================
-  // Host read (H2C only)
-  assign m_host_araddr = h2c_host_araddr;
-  assign m_host_arvalid = h2c_host_arvalid;
-  assign m_host_rready = h2c_host_rready;
+    //=========================================================================
+    // C2H Engine with Burst Support
+    //=========================================================================
+    dma_c2h u_c2h (
+        .clk,
+        .rst_n,
+        .start(start && dir && !busy),
+        .host_addr,
+        .local_addr,
+        .length(length_reg),
+        .burst_len(burst_len_reg),
+        .busy(c2h_busy),
+        .done(c2h_done),
+        // Local read (AXI4)
+        .m_local_araddr,
+        .m_local_arlen,
+        .m_local_arsize,
+        .m_local_arburst,
+        .m_local_arvalid,
+        .m_local_arready,
+        .m_local_rdata,
+        .m_local_rresp,
+        .m_local_rlast,
+        .m_local_rvalid,
+        .m_local_rready,
+        // Host write (AXI4)
+        .m_host_awaddr,
+        .m_host_awlen,
+        .m_host_awsize,
+        .m_host_awburst,
+        .m_host_awvalid,
+        .m_host_awready,
+        .m_host_wdata,
+        .m_host_wstrb,
+        .m_host_wlast,
+        .m_host_wvalid,
+        .m_host_wready,
+        .m_host_bresp,
+        .m_host_bvalid,
+        .m_host_bready
+    );
 
-  // Host write (C2H only)
-  assign m_host_awaddr = c2h_host_awaddr;
-  assign m_host_awvalid = c2h_host_awvalid;
-  assign m_host_wdata = c2h_host_wdata;
-  assign m_host_wstrb = c2h_host_wstrb;
-  assign m_host_wvalid = c2h_host_wvalid;
-  assign m_host_bready = c2h_host_bready;
-
-  // Local read (C2H only)
-  assign m_local_araddr = c2h_local_araddr;
-  assign m_local_arvalid = c2h_local_arvalid;
-  assign m_local_rready = c2h_local_rready;
-
-  // Local write (H2C only)
-  assign m_local_awaddr = h2c_local_awaddr;
-  assign m_local_awvalid = h2c_local_awvalid;
-  assign m_local_wdata = h2c_local_wdata;
-  assign m_local_wstrb = h2c_local_wstrb;
-  assign m_local_wvalid = h2c_local_wvalid;
-  assign m_local_bready = h2c_local_bready;
-
-  //=========================================================================
-  // H2C Engine: Host → FPGA (read from m_host, write to m_local)
-  //=========================================================================
-  dma_h2c u_h2c(.clk,
-                .rst_n,
-                .start(start && !dir && !busy),
-                .host_addr,
-                .local_addr,
-                .length(length_reg),
-                .busy(h2c_busy),
-                .done(h2c_done),
-                // Host read
-                .m_host_araddr(h2c_host_araddr),
-                .m_host_arvalid(h2c_host_arvalid),
-                .m_host_arready,
-                .m_host_rdata,
-                .m_host_rresp,
-                .m_host_rvalid,
-                .m_host_rready(h2c_host_rready),
-                // Local write
-                .m_local_awaddr(h2c_local_awaddr),
-                .m_local_awvalid(h2c_local_awvalid),
-                .m_local_awready,
-                .m_local_wdata(h2c_local_wdata),
-                .m_local_wstrb(h2c_local_wstrb),
-                .m_local_wvalid(h2c_local_wvalid),
-                .m_local_wready,
-                .m_local_bresp,
-                .m_local_bvalid,
-                .m_local_bready(h2c_local_bready));
-
-  //=========================================================================
-  // C2H Engine: FPGA → Host (read from m_local, write to m_host)
-  //=========================================================================
-  dma_c2h u_c2h(.clk,
-                .rst_n,
-                .start(start && dir && !busy),
-                .host_addr,
-                .local_addr,
-                .length(length_reg),
-                .busy(c2h_busy),
-                .done(c2h_done),
-                // Local read
-                .m_local_araddr(c2h_local_araddr),
-                .m_local_arvalid(c2h_local_arvalid),
-                .m_local_arready,
-                .m_local_rdata,
-                .m_local_rresp,
-                .m_local_rvalid,
-                .m_local_rready(c2h_local_rready),
-                // Host write
-                .m_host_awaddr(c2h_host_awaddr),
-                .m_host_awvalid(c2h_host_awvalid),
-                .m_host_awready,
-                .m_host_wdata(c2h_host_wdata),
-                .m_host_wstrb(c2h_host_wstrb),
-                .m_host_wvalid(c2h_host_wvalid),
-                .m_host_wready,
-                .m_host_bresp,
-                .m_host_bvalid,
-                .m_host_bready(c2h_host_bready));
 endmodule
 
 //=============================================================================
-// H2C: Host to Card - Read from host, write to local RAM
+// H2C Burst Engine: Host → FPGA
+// Reads burst from host, writes burst to local RAM
 //=============================================================================
-module dma_h2c
-    (input logic clk,
-     input logic rst_n,
+module dma_h2c (
+    input  logic        clk,
+    input  logic        rst_n,
 
-     input logic start,
-     input logic [63 : 0] host_addr,
-     input logic [31 : 0] local_addr,
-     input logic [31 : 0] length,
-     output logic busy,
-     output logic done,
+    input  logic        start,
+    input  logic [63:0] host_addr,
+    input  logic [31:0] local_addr,
+    input  logic [31:0] length,
+    input  logic [7:0]  burst_len,      // Beats per burst (1-16)
+    output logic        busy,
+    output logic        done,
 
-     // AXI Master - read from host
-     output logic [63 : 0] m_host_araddr,
-     output logic m_host_arvalid,
-     input logic m_host_arready,
-     input logic [63 : 0] m_host_rdata,
-     input logic [1 : 0] m_host_rresp,
-     input logic m_host_rvalid,
-     output logic m_host_rready,
+    // AXI4 Master - read from host
+    output logic [63:0] m_host_araddr,
+    output logic [7:0]  m_host_arlen,
+    output logic [2:0]  m_host_arsize,
+    output logic [1:0]  m_host_arburst,
+    output logic        m_host_arvalid,
+    input  logic        m_host_arready,
+    input  logic [63:0] m_host_rdata,
+    input  logic [1:0]  m_host_rresp,
+    input  logic        m_host_rlast,
+    input  logic        m_host_rvalid,
+    output logic        m_host_rready,
 
-     // AXI Master - write to local
-     output logic [31 : 0] m_local_awaddr,
-     output logic m_local_awvalid,
-     input logic m_local_awready,
-     output logic [63 : 0] m_local_wdata,
-     output logic [7 : 0] m_local_wstrb,
-     output logic m_local_wvalid,
-     input logic m_local_wready,
-     input logic [1 : 0] m_local_bresp,
-     input logic m_local_bvalid,
-     output logic m_local_bready);
+    // AXI4 Master - write to local
+    output logic [31:0] m_local_awaddr,
+    output logic [7:0]  m_local_awlen,
+    output logic [2:0]  m_local_awsize,
+    output logic [1:0]  m_local_awburst,
+    output logic        m_local_awvalid,
+    input  logic        m_local_awready,
+    output logic [63:0] m_local_wdata,
+    output logic [7:0]  m_local_wstrb,
+    output logic        m_local_wlast,
+    output logic        m_local_wvalid,
+    input  logic        m_local_wready,
+    input  logic [1:0]  m_local_bresp,
+    input  logic        m_local_bvalid,
+    output logic        m_local_bready
+);
 
-  typedef enum logic [2 : 0] {
-    IDLE,
-    RD_ADDR, // Issue read address to host
-    RD_DATA, // Wait for read data
-    WR_ADDR, // Issue write address+data to local
-    WR_RESP, // Wait for write response
-    DONE
-  } state_e;
+    // Data buffer for burst (max 16 beats)
+    logic [63:0] data_buf [16];
+    logic [3:0]  buf_wr_ptr, buf_rd_ptr;
+    logic [4:0]  beats_buffered;
 
-  state_e state;
-  logic [63 : 0] cur_host;
-  logic [31 : 0] cur_local;
-  logic [31 : 0] bytes_left;
-  logic [63 : 0] data_buf;
+    typedef enum logic [3:0] {
+        IDLE,
+        CALC_BURST,     // Calculate burst size for this iteration
+        RD_ADDR,        // Issue read address to host
+        RD_DATA,        // Receive read data burst
+        WR_ADDR,        // Issue write address to local
+        WR_DATA,        // Send write data burst
+        WR_RESP,        // Wait for write response
+        NEXT_BURST,     // Prepare for next burst
+        DONE_STATE
+    } state_e;
 
-  assign busy = (state != IDLE) && (state != DONE);
-  assign done = (state == DONE);
+    state_e state;
+    logic [63:0] cur_host;
+    logic [31:0] cur_local;
+    logic [31:0] bytes_left;
+    logic [7:0]  cur_burst_len;    // Actual burst length for current iteration
+    logic [7:0]  beats_to_read;
+    logic [7:0]  beats_to_write;
 
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      state <= IDLE;
-      cur_host <= 0;
-      cur_local <= 0;
-      bytes_left <= 0;
-      data_buf <= 0;
-      m_host_araddr <= 0;
-      m_host_arvalid <= 0;
-      m_host_rready <= 0;
-      m_local_awaddr <= 0;
-      m_local_awvalid <= 0;
-      m_local_wdata <= 0;
-      m_local_wstrb <= 0;
-      m_local_wvalid <= 0;
-      m_local_bready <= 0;
-    end else begin
-      case (state)
-        IDLE: begin
-          if (start && length > 0) begin
-            cur_host <= host_addr;
-            cur_local <= local_addr;
-            bytes_left <= length;
-            state <= RD_ADDR;
-          end
-        end
+    assign busy = (state != IDLE) && (state != DONE_STATE);
+    assign done = (state == DONE_STATE);
 
-        RD_ADDR: begin
-          m_host_araddr <= cur_host;
-          m_host_arvalid <= 1;
-          if (m_host_arvalid && m_host_arready) begin
+    // Fixed AXI parameters
+    assign m_host_arsize = 3'b011;   // 8 bytes per beat
+    assign m_host_arburst = 2'b01;   // INCR
+    assign m_local_awsize = 3'b011;
+    assign m_local_awburst = 2'b01;
+    assign m_local_wstrb = 8'hFF;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= IDLE;
+            cur_host <= 0;
+            cur_local <= 0;
+            bytes_left <= 0;
+            cur_burst_len <= 0;
+            beats_to_read <= 0;
+            beats_to_write <= 0;
+            buf_wr_ptr <= 0;
+            buf_rd_ptr <= 0;
+            beats_buffered <= 0;
+            m_host_araddr <= 0;
+            m_host_arlen <= 0;
             m_host_arvalid <= 0;
-            m_host_rready <= 1;
-            state <= RD_DATA;
-          end
-        end
-
-        RD_DATA: begin
-          if (m_host_rvalid) begin
-            data_buf <= m_host_rdata;
             m_host_rready <= 0;
-            // Setup write address/data for next state
-            m_local_awaddr <= cur_local;
-            m_local_wdata <= m_host_rdata; // Use rdata directly
-            m_local_wstrb <= 8'hFF;
-            state <= WR_ADDR;
-          end
-        end
-
-        WR_ADDR: begin
-          // Assert both AW and W together
-          m_local_awvalid <= 1;
-          m_local_wvalid <= 1;
-          // Wait for BOTH channels to be accepted
-          if (m_local_awvalid && m_local_awready && m_local_wvalid &&
-              m_local_wready) begin
+            m_local_awaddr <= 0;
+            m_local_awlen <= 0;
             m_local_awvalid <= 0;
+            m_local_wdata <= 0;
+            m_local_wlast <= 0;
             m_local_wvalid <= 0;
-            m_local_bready <= 1;
-            state <= WR_RESP;
-          end
-        end
-
-          // WR_DATA removed - merged into WR_ADDR
-
-        WR_RESP: begin
-          if (m_local_bvalid) begin
             m_local_bready <= 0;
-            cur_host <= cur_host + 8;
-            cur_local <= cur_local + 8;
-            if (bytes_left <= 8)
-              state <= DONE;
-            else begin
-              bytes_left <= bytes_left - 8;
-              state <= RD_ADDR;
-            end
-          end
-        end
+        end else begin
+            case (state)
+                IDLE: begin
+                    if (start && length > 0) begin
+                        cur_host <= host_addr;
+                        cur_local <= local_addr;
+                        bytes_left <= length;
+                        state <= CALC_BURST;
+                    end
+                end
 
-        DONE: begin
-          state <= IDLE;
+                CALC_BURST: begin
+                    // Calculate burst length: min(burst_len, bytes_left/8)
+                    // bytes_left is in bytes, each beat is 8 bytes
+                    if (((bytes_left + 7) >> 3) >= burst_len) begin
+                        cur_burst_len <= burst_len;
+                    end else begin
+                        cur_burst_len <= ((bytes_left + 7) >> 3);
+                    end
+                    
+                    buf_wr_ptr <= 0;
+                    buf_rd_ptr <= 0;
+                    beats_buffered <= 0;
+                    state <= RD_ADDR;
+                end
+
+                RD_ADDR: begin
+                    m_host_araddr <= cur_host;
+                    m_host_arlen <= cur_burst_len - 1;  // AXI: len = beats - 1
+                    m_host_arvalid <= 1;
+                    beats_to_read <= cur_burst_len;
+                    
+                    if (m_host_arvalid && m_host_arready) begin
+                        m_host_arvalid <= 0;
+                        m_host_rready <= 1;
+                        state <= RD_DATA;
+                    end
+                end
+
+                RD_DATA: begin
+                    if (m_host_rvalid && m_host_rready) begin
+                        // Store data in buffer
+                        data_buf[buf_wr_ptr] <= m_host_rdata;
+                        buf_wr_ptr <= buf_wr_ptr + 1;
+                        beats_buffered <= beats_buffered + 1;
+                        beats_to_read <= beats_to_read - 1;
+                        
+                        if (m_host_rlast || beats_to_read == 1) begin
+                            m_host_rready <= 0;
+                            state <= WR_ADDR;
+                        end
+                    end
+                end
+
+                WR_ADDR: begin
+                    m_local_awaddr <= cur_local;
+                    m_local_awlen <= cur_burst_len - 1;
+                    m_local_awvalid <= 1;
+                    beats_to_write <= cur_burst_len;
+                    buf_rd_ptr <= 0;
+                    
+                    if (m_local_awvalid && m_local_awready) begin
+                        m_local_awvalid <= 0;
+                        // Start sending data
+                        m_local_wdata <= data_buf[0];
+                        m_local_wvalid <= 1;
+                        m_local_wlast <= (cur_burst_len == 1);
+                        buf_rd_ptr <= 1;
+                        state <= WR_DATA;
+                    end
+                end
+
+                WR_DATA: begin
+                    if (m_local_wvalid && m_local_wready) begin
+                        beats_to_write <= beats_to_write - 1;
+                        
+                        if (m_local_wlast) begin
+                            m_local_wvalid <= 0;
+                            m_local_wlast <= 0;
+                            m_local_bready <= 1;
+                            state <= WR_RESP;
+                        end else begin
+                            m_local_wdata <= data_buf[buf_rd_ptr];
+                            buf_rd_ptr <= buf_rd_ptr + 1;
+                            m_local_wlast <= (beats_to_write == 2);
+                        end
+                    end
+                end
+
+                WR_RESP: begin
+                    if (m_local_bvalid && m_local_bready) begin
+                        m_local_bready <= 0;
+                        
+                        // Update pointers - bytes_transferred = cur_burst_len * 8
+                        cur_host <= cur_host + ({24'b0, cur_burst_len} << 3);
+                        cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
+                        
+                        if (bytes_left <= ({24'b0, cur_burst_len} << 3))
+                            state <= DONE_STATE;
+                        else begin
+                            bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
+                            state <= CALC_BURST;
+                        end
+                    end
+                end
+
+                DONE_STATE: begin
+                    state <= IDLE;
+                end
+
+                default: state <= IDLE;
+            endcase
         end
-      endcase
     end
-  end
 endmodule
 
 //=============================================================================
-// C2H: Card to Host - Read from local RAM, write to host
+// C2H Burst Engine: FPGA → Host
+// Reads burst from local RAM, writes burst to host
 //=============================================================================
-module dma_c2h
-    (input logic clk,
-     input logic rst_n,
+module dma_c2h (
+    input  logic        clk,
+    input  logic        rst_n,
 
-     input logic start,
-     input logic [63 : 0] host_addr,
-     input logic [31 : 0] local_addr,
-     input logic [31 : 0] length,
-     output logic busy,
-     output logic done,
+    input  logic        start,
+    input  logic [63:0] host_addr,
+    input  logic [31:0] local_addr,
+    input  logic [31:0] length,
+    input  logic [7:0]  burst_len,
+    output logic        busy,
+    output logic        done,
 
-     // AXI Master - read from local
-     output logic [31 : 0] m_local_araddr,
-     output logic m_local_arvalid,
-     input logic m_local_arready,
-     input logic [63 : 0] m_local_rdata,
-     input logic [1 : 0] m_local_rresp,
-     input logic m_local_rvalid,
-     output logic m_local_rready,
+    // AXI4 Master - read from local
+    output logic [31:0] m_local_araddr,
+    output logic [7:0]  m_local_arlen,
+    output logic [2:0]  m_local_arsize,
+    output logic [1:0]  m_local_arburst,
+    output logic        m_local_arvalid,
+    input  logic        m_local_arready,
+    input  logic [63:0] m_local_rdata,
+    input  logic [1:0]  m_local_rresp,
+    input  logic        m_local_rlast,
+    input  logic        m_local_rvalid,
+    output logic        m_local_rready,
 
-     // AXI Master - write to host
-     output logic [63 : 0] m_host_awaddr,
-     output logic m_host_awvalid,
-     input logic m_host_awready,
-     output logic [63 : 0] m_host_wdata,
-     output logic [7 : 0] m_host_wstrb,
-     output logic m_host_wvalid,
-     input logic m_host_wready,
-     input logic [1 : 0] m_host_bresp,
-     input logic m_host_bvalid,
-     output logic m_host_bready);
+    // AXI4 Master - write to host
+    output logic [63:0] m_host_awaddr,
+    output logic [7:0]  m_host_awlen,
+    output logic [2:0]  m_host_awsize,
+    output logic [1:0]  m_host_awburst,
+    output logic        m_host_awvalid,
+    input  logic        m_host_awready,
+    output logic [63:0] m_host_wdata,
+    output logic [7:0]  m_host_wstrb,
+    output logic        m_host_wlast,
+    output logic        m_host_wvalid,
+    input  logic        m_host_wready,
+    input  logic [1:0]  m_host_bresp,
+    input  logic        m_host_bvalid,
+    output logic        m_host_bready
+);
 
-  typedef enum logic [2 : 0] {
-    IDLE,
-    RD_ADDR, // Issue read address to local
-    RD_DATA, // Wait for read data
-    WR_ADDR, // Issue write address+data to host
-    WR_RESP, // Wait for write response
-    DONE
-  } state_e;
+    // Data buffer for burst (max 16 beats)
+    logic [63:0] data_buf [16];
+    logic [3:0]  buf_wr_ptr, buf_rd_ptr;
 
-  state_e state;
-  logic [63 : 0] cur_host;
-  logic [31 : 0] cur_local;
-  logic [31 : 0] bytes_left;
-  logic [63 : 0] data_buf;
+    typedef enum logic [3:0] {
+        IDLE,
+        CALC_BURST,
+        RD_ADDR,
+        RD_DATA,
+        WR_ADDR,
+        WR_DATA,
+        WR_RESP,
+        DONE_STATE
+    } state_e;
 
-  assign busy = (state != IDLE) && (state != DONE);
-  assign done = (state == DONE);
+    state_e state;
+    logic [63:0] cur_host;
+    logic [31:0] cur_local;
+    logic [31:0] bytes_left;
+    logic [7:0]  cur_burst_len;
+    logic [7:0]  beats_to_read;
+    logic [7:0]  beats_to_write;
 
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      state <= IDLE;
-      cur_host <= 0;
-      cur_local <= 0;
-      bytes_left <= 0;
-      data_buf <= 0;
-      m_local_araddr <= 0;
-      m_local_arvalid <= 0;
-      m_local_rready <= 0;
-      m_host_awaddr <= 0;
-      m_host_awvalid <= 0;
-      m_host_wdata <= 0;
-      m_host_wstrb <= 0;
-      m_host_wvalid <= 0;
-      m_host_bready <= 0;
-    end else begin
-      case (state)
-        IDLE: begin
-          if (start && length > 0) begin
-            cur_host <= host_addr;
-            cur_local <= local_addr;
-            bytes_left <= length;
-            state <= RD_ADDR;
-          end
-        end
+    assign busy = (state != IDLE) && (state != DONE_STATE);
+    assign done = (state == DONE_STATE);
 
-        RD_ADDR: begin
-          m_local_araddr <= cur_local;
-          m_local_arvalid <= 1;
-          if (m_local_arvalid && m_local_arready) begin
+    assign m_local_arsize = 3'b011;
+    assign m_local_arburst = 2'b01;
+    assign m_host_awsize = 3'b011;
+    assign m_host_awburst = 2'b01;
+    assign m_host_wstrb = 8'hFF;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= IDLE;
+            cur_host <= 0;
+            cur_local <= 0;
+            bytes_left <= 0;
+            cur_burst_len <= 0;
+            beats_to_read <= 0;
+            beats_to_write <= 0;
+            buf_wr_ptr <= 0;
+            buf_rd_ptr <= 0;
+            m_local_araddr <= 0;
+            m_local_arlen <= 0;
             m_local_arvalid <= 0;
-            m_local_rready <= 1;
-            state <= RD_DATA;
-          end
-        end
-
-        RD_DATA: begin
-          if (m_local_rvalid) begin
-            data_buf <= m_local_rdata;
             m_local_rready <= 0;
-            // Setup write address/data for next state
-            m_host_awaddr <= cur_host;
-            m_host_wdata <= m_local_rdata; // Use rdata directly
-            m_host_wstrb <= 8'hFF;
-            state <= WR_ADDR;
-          end
-        end
-
-        WR_ADDR: begin
-          // Assert both AW and W together (axi_pcie_master needs both)
-          m_host_awvalid <= 1;
-          m_host_wvalid <= 1;
-          // Wait for BOTH channels to be accepted
-          if (m_host_awvalid && m_host_awready && m_host_wvalid &&
-              m_host_wready) begin
+            m_host_awaddr <= 0;
+            m_host_awlen <= 0;
             m_host_awvalid <= 0;
+            m_host_wdata <= 0;
+            m_host_wlast <= 0;
             m_host_wvalid <= 0;
-            m_host_bready <= 1;
-            state <= WR_RESP;
-          end
-        end
-
-          // WR_DATA removed - merged into WR_ADDR
-
-        WR_RESP: begin
-          if (m_host_bvalid) begin
             m_host_bready <= 0;
-            cur_host <= cur_host + 8;
-            cur_local <= cur_local + 8;
-            if (bytes_left <= 8)
-              state <= DONE;
-            else begin
-              bytes_left <= bytes_left - 8;
-              state <= RD_ADDR;
-            end
-          end
-        end
+        end else begin
+            case (state)
+                IDLE: begin
+                    if (start && length > 0) begin
+                        cur_host <= host_addr;
+                        cur_local <= local_addr;
+                        bytes_left <= length;
+                        state <= CALC_BURST;
+                    end
+                end
 
-        DONE: begin
-          state <= IDLE;
+                CALC_BURST: begin
+                    if (((bytes_left + 7) >> 3) >= burst_len)
+                        cur_burst_len <= burst_len;
+                    else
+                        cur_burst_len <= ((bytes_left + 7) >> 3);
+                    
+                    buf_wr_ptr <= 0;
+                    buf_rd_ptr <= 0;
+                    state <= RD_ADDR;
+                end
+
+                RD_ADDR: begin
+                    m_local_araddr <= cur_local;
+                    m_local_arlen <= cur_burst_len - 1;
+                    m_local_arvalid <= 1;
+                    beats_to_read <= cur_burst_len;
+                    
+                    if (m_local_arvalid && m_local_arready) begin
+                        m_local_arvalid <= 0;
+                        m_local_rready <= 1;
+                        state <= RD_DATA;
+                    end
+                end
+
+                RD_DATA: begin
+                    if (m_local_rvalid && m_local_rready) begin
+                        data_buf[buf_wr_ptr] <= m_local_rdata;
+                        buf_wr_ptr <= buf_wr_ptr + 1;
+                        beats_to_read <= beats_to_read - 1;
+                        
+                        if (m_local_rlast || beats_to_read == 1) begin
+                            m_local_rready <= 0;
+                            state <= WR_ADDR;
+                        end
+                    end
+                end
+
+                WR_ADDR: begin
+                    m_host_awaddr <= cur_host;
+                    m_host_awlen <= cur_burst_len - 1;
+                    m_host_awvalid <= 1;
+                    beats_to_write <= cur_burst_len;
+                    buf_rd_ptr <= 0;
+                    
+                    if (m_host_awvalid && m_host_awready) begin
+                        m_host_awvalid <= 0;
+                        m_host_wdata <= data_buf[0];
+                        m_host_wvalid <= 1;
+                        m_host_wlast <= (cur_burst_len == 1);
+                        buf_rd_ptr <= 1;
+                        state <= WR_DATA;
+                    end
+                end
+
+                WR_DATA: begin
+                    if (m_host_wvalid && m_host_wready) begin
+                        beats_to_write <= beats_to_write - 1;
+                        
+                        if (m_host_wlast) begin
+                            m_host_wvalid <= 0;
+                            m_host_wlast <= 0;
+                            m_host_bready <= 1;
+                            state <= WR_RESP;
+                        end else begin
+                            m_host_wdata <= data_buf[buf_rd_ptr];
+                            buf_rd_ptr <= buf_rd_ptr + 1;
+                            m_host_wlast <= (beats_to_write == 2);
+                        end
+                    end
+                end
+
+                WR_RESP: begin
+                    if (m_host_bvalid && m_host_bready) begin
+                        m_host_bready <= 0;
+                        
+                        // Update pointers - bytes_transferred = cur_burst_len * 8
+                        cur_host <= cur_host + ({24'b0, cur_burst_len} << 3);
+                        cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
+                        
+                        if (bytes_left <= ({24'b0, cur_burst_len} << 3))
+                            state <= DONE_STATE;
+                        else begin
+                            bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
+                            state <= CALC_BURST;
+                        end
+                    end
+                end
+
+                DONE_STATE: begin
+                    state <= IDLE;
+                end
+
+                default: state <= IDLE;
+            endcase
         end
-      endcase
     end
-  end
 endmodule

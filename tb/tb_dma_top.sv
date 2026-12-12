@@ -1,9 +1,9 @@
 //-----------------------------------------------------------------------------
-// tb_dma_burst_top.sv - Testbench top connecting DMA to burst RAM
+// tb_dma_top.sv - Testbench top connecting DMA to burst RAM
 //
 // Simulates host memory interface for testing DMA burst transfers
 //-----------------------------------------------------------------------------
-module tb_dma_burst_top
+module tb_dma_top
     import rtile_pkg::*;
 (
     input  logic        clk,
@@ -92,7 +92,7 @@ module tb_dma_burst_top
     //=========================================================================
     // DMA Engine with Burst Support
     //=========================================================================
-    dma_engine_burst u_dma (
+    dma_engine u_dma (
         .clk,
         .rst_n,
         // Config registers

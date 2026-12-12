@@ -3,13 +3,13 @@
 //
 // Tests H2C and C2H transfers with various burst lengths
 //-----------------------------------------------------------------------------
-#include "Vtb_dma_burst_top.h"
+#include "Vtb_dma_top.h"
 #include "verilated.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 
-Vtb_dma_burst_top *dut;
+Vtb_dma_top *dut;
 uint64_t sim_time = 0;
 
 // Simulated host memory (4KB)
@@ -133,7 +133,7 @@ bool test_c2h(uint32_t host_addr, uint32_t local_addr, uint32_t length, uint8_t 
 
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
-    dut = new Vtb_dma_burst_top;
+    dut = new Vtb_dma_top;
     
     printf("=== DMA Burst Engine Testbench ===\n\n");
     

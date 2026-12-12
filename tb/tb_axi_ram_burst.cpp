@@ -1,12 +1,12 @@
 //-----------------------------------------------------------------------------
-// tb_axi_ram_burst.cpp - Testbench for AXI4 RAM with burst support
+// tb_axi_ram.cpp - Testbench for AXI4 RAM with burst support
 //-----------------------------------------------------------------------------
-#include "Vaxi_ram_burst.h"
+#include "Vaxi_ram.h"
 #include "verilated.h"
 #include <cstdio>
 #include <cstdint>
 
-Vaxi_ram_burst *dut;
+Vaxi_ram *dut;
 uint64_t sim_time = 0;
 
 void tick() {
@@ -137,7 +137,7 @@ void axi_read_burst(uint32_t addr, uint64_t *data, int len) {
 
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
-    dut = new Vaxi_ram_burst;
+    dut = new Vaxi_ram;
     
     printf("=== AXI RAM Burst Testbench ===\n\n");
     
