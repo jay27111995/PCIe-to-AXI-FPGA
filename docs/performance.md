@@ -16,15 +16,28 @@ Performance measurements, analysis, and optimization roadmap for the PCIe-AXI br
 
 ## Hardware Measurements (Agilex 7 @ 500 MHz)
 
+### Host → FPGA (BAR MMIO, DMA H2C)
+
 | Metric | Value | Notes |
 |--------|-------|-------|
-| BAR MMIO read (wall clock) | ~850-900 ns | Host→FPGA→Host round-trip |
-| FPGA internal (MRd→CplD) | 10 ns (5 cycles) | From sniffer timestamps |
-| AXI write (W→B) | ~2 ns (1 cycle) | |
-| AXI read (AR→R) | ~4 ns (2 cycles) | |
-| DMA H2C (64B) | ~11 μs | Host→FPGA |
-| DMA C2H (256B) | ~1.5 μs | FPGA→Host |
-| DMA read from host memory | ~3-4 μs | FPGA initiates read |
+| BAR MMIO write | ~400-500 ns | Posted write, no completion |
+| BAR MMIO read (round-trip) | ~850-900 ns | Includes CplD return |
+| DMA H2C (64B) | ~11 μs | Host memory → FPGA RAM |
+
+### FPGA → Host (DMA C2H, Memory Read)
+
+| Metric | Value | Notes |
+|--------|-------|-------|
+| DMA C2H (256B) | ~1.5 μs | FPGA RAM → Host memory |
+| DMA read from host memory | ~3-4 μs | FPGA initiates MRd |
+
+### FPGA Internal (from sniffer timestamps)
+
+| Metric | Value | Notes |
+|--------|-------|-------|
+| MRd → CplD | 10 ns (5 cycles) | PCIe bridge processing |
+| AXI write (W→B) | ~2 ns (1 cycle) | RAM write response |
+| AXI read (AR→R) | ~4 ns (2 cycles) | RAM read response |
 
 ## Efficiency Analysis
 
