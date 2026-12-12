@@ -86,21 +86,30 @@ module pcie_axi_bridge
     //=========================================================================
     // AXI Master Interface - Host memory access (FPGA reads/writes host)
     // Connect to: DMA engines, scatter-gather controllers, etc.
+    // Note: Burst signals accepted but currently treated as single-beat
     //=========================================================================
     input  logic [63:0]             m_axi_awaddr,
+    input  logic [7:0]              m_axi_awlen,    // Burst length - 1 (ignored, treated as 0)
+    input  logic [2:0]              m_axi_awsize,   // Beat size (ignored, uses 8 bytes)
+    input  logic [1:0]              m_axi_awburst,  // Burst type (ignored)
     input  logic                    m_axi_awvalid,
     output logic                    m_axi_awready,
     input  logic [AXI_DATA_W-1:0]   m_axi_wdata,
     input  logic [AXI_DATA_W/8-1:0] m_axi_wstrb,
+    input  logic                    m_axi_wlast,    // Last write beat (ignored)
     input  logic                    m_axi_wvalid,
     output logic                    m_axi_wready,
     output logic [1:0]              m_axi_bresp,
     output logic                    m_axi_bvalid,
     input  logic                    m_axi_bready,
     input  logic [63:0]             m_axi_araddr,
+    input  logic [7:0]              m_axi_arlen,    // Burst length - 1 (ignored, treated as 0)
+    input  logic [2:0]              m_axi_arsize,   // Beat size (ignored, uses 8 bytes)
+    input  logic [1:0]              m_axi_arburst,  // Burst type (ignored)
     input  logic                    m_axi_arvalid,
     output logic                    m_axi_arready,
     output logic [AXI_DATA_W-1:0]   m_axi_rdata,
+    output logic                    m_axi_rlast,    // Last read beat
     output logic [1:0]              m_axi_rresp,
     output logic                    m_axi_rvalid,
     input  logic                    m_axi_rready,
@@ -183,6 +192,9 @@ module pcie_axi_bridge
     logic [7:0]  host_mrd_tag;
     logic        host_mrd_pending;   // Request waiting to be sent
     logic        host_mrd_inflight;  // MRd TLP sent, waiting for CplD
+
+    // Always single-beat responses (burst not yet supported)
+    assign m_axi_rlast = 1'b1;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

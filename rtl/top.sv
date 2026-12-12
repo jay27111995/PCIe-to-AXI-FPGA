@@ -68,10 +68,14 @@ module top
     logic        brg_rvalid_mux;
     logic        brg_rready;
 
-    // DMA → Bridge AXI master (host memory access)
+    // DMA → Bridge AXI master (host memory access, AXI4 with burst)
     logic [63:0] dma_host_awaddr, dma_host_araddr;
+    logic [7:0]  dma_host_awlen, dma_host_arlen;
+    logic [2:0]  dma_host_awsize, dma_host_arsize;
+    logic [1:0]  dma_host_awburst, dma_host_arburst;
     logic [63:0] dma_host_wdata, dma_host_rdata;
     logic [7:0]  dma_host_wstrb;
+    logic        dma_host_wlast, dma_host_rlast;
     logic [1:0]  dma_host_bresp, dma_host_rresp;
     logic dma_host_awvalid, dma_host_awready, dma_host_wvalid, dma_host_wready;
     logic dma_host_bvalid, dma_host_bready, dma_host_arvalid, dma_host_arready;
@@ -95,19 +99,27 @@ module top
     logic ram_bar_bvalid, ram_bar_bready, ram_bar_arvalid, ram_bar_arready;
     logic ram_bar_rvalid, ram_bar_rready;
 
-    // DMA local RAM access
+    // DMA local RAM access (AXI4 with burst)
     logic [31:0] dma_local_awaddr, dma_local_araddr;
+    logic [7:0]  dma_local_awlen, dma_local_arlen;
+    logic [2:0]  dma_local_awsize, dma_local_arsize;
+    logic [1:0]  dma_local_awburst, dma_local_arburst;
     logic [63:0] dma_local_wdata, dma_local_rdata;
     logic [7:0]  dma_local_wstrb;
+    logic        dma_local_wlast, dma_local_rlast;
     logic [1:0]  dma_local_bresp, dma_local_rresp;
     logic dma_local_awvalid, dma_local_awready, dma_local_wvalid, dma_local_wready;
     logic dma_local_bvalid, dma_local_bready, dma_local_arvalid, dma_local_arready;
     logic dma_local_rvalid, dma_local_rready;
 
-    // RAM arbiter signals
+    // RAM arbiter signals (AXI4 with burst)
     logic [31:0] ram_awaddr, ram_araddr;
+    logic [7:0]  ram_awlen, ram_arlen;
+    logic [2:0]  ram_awsize, ram_arsize;
+    logic [1:0]  ram_awburst, ram_arburst;
     logic [63:0] ram_wdata, ram_rdata;
     logic [7:0]  ram_wstrb;
+    logic        ram_wlast, ram_rlast;
     logic [1:0]  ram_bresp, ram_rresp;
     logic ram_awvalid, ram_awready, ram_wvalid, ram_wready;
     logic ram_bvalid, ram_bready, ram_arvalid, ram_arready;
@@ -141,12 +153,14 @@ module top
         .s_axi_bresp(brg_bresp), .s_axi_bvalid(brg_bvalid), .s_axi_bready(brg_bready),
         .s_axi_araddr(brg_araddr), .s_axi_arvalid(brg_arvalid), .s_axi_arready(brg_arready),
         .s_axi_rdata(brg_rdata_mux), .s_axi_rresp(brg_rresp_mux), .s_axi_rvalid(brg_rvalid_mux), .s_axi_rready(brg_rready),
-        // AXI Master input (DMA → host)
-        .m_axi_awaddr(dma_host_awaddr), .m_axi_awvalid(dma_host_awvalid), .m_axi_awready(dma_host_awready),
-        .m_axi_wdata(dma_host_wdata), .m_axi_wstrb(dma_host_wstrb), .m_axi_wvalid(dma_host_wvalid), .m_axi_wready(dma_host_wready),
+        // AXI Master input (DMA → host, AXI4 with burst)
+        .m_axi_awaddr(dma_host_awaddr), .m_axi_awlen(dma_host_awlen), .m_axi_awsize(dma_host_awsize), .m_axi_awburst(dma_host_awburst),
+        .m_axi_awvalid(dma_host_awvalid), .m_axi_awready(dma_host_awready),
+        .m_axi_wdata(dma_host_wdata), .m_axi_wstrb(dma_host_wstrb), .m_axi_wlast(dma_host_wlast), .m_axi_wvalid(dma_host_wvalid), .m_axi_wready(dma_host_wready),
         .m_axi_bresp(dma_host_bresp), .m_axi_bvalid(dma_host_bvalid), .m_axi_bready(dma_host_bready),
-        .m_axi_araddr(dma_host_araddr), .m_axi_arvalid(dma_host_arvalid), .m_axi_arready(dma_host_arready),
-        .m_axi_rdata(dma_host_rdata), .m_axi_rresp(dma_host_rresp), .m_axi_rvalid(dma_host_rvalid), .m_axi_rready(dma_host_rready),
+        .m_axi_araddr(dma_host_araddr), .m_axi_arlen(dma_host_arlen), .m_axi_arsize(dma_host_arsize), .m_axi_arburst(dma_host_arburst),
+        .m_axi_arvalid(dma_host_arvalid), .m_axi_arready(dma_host_arready),
+        .m_axi_rdata(dma_host_rdata), .m_axi_rlast(dma_host_rlast), .m_axi_rresp(dma_host_rresp), .m_axi_rvalid(dma_host_rvalid), .m_axi_rready(dma_host_rready),
         // MSI-X
         .msix_valid(msix_valid_i), .msix_ready(msix_ready_i),
         .msix_addr(msix_addr_i), .msix_data(msix_data_i)
@@ -381,18 +395,22 @@ module top
         .s_axi_bresp(dma_s_bresp), .s_axi_bvalid(dma_s_bvalid), .s_axi_bready(dma_s_bready),
         .s_axi_araddr(dma_s_araddr), .s_axi_arvalid(dma_s_arvalid), .s_axi_arready(dma_s_arready),
         .s_axi_rdata(dma_s_rdata), .s_axi_rresp(dma_s_rresp), .s_axi_rvalid(dma_s_rvalid), .s_axi_rready(dma_s_rready),
-        // Local RAM
-        .m_local_awaddr(dma_local_awaddr), .m_local_awvalid(dma_local_awvalid), .m_local_awready(dma_local_awready),
-        .m_local_wdata(dma_local_wdata), .m_local_wstrb(dma_local_wstrb), .m_local_wvalid(dma_local_wvalid), .m_local_wready(dma_local_wready),
+        // Local RAM (AXI4 with burst)
+        .m_local_awaddr(dma_local_awaddr), .m_local_awlen(dma_local_awlen), .m_local_awsize(dma_local_awsize), .m_local_awburst(dma_local_awburst),
+        .m_local_awvalid(dma_local_awvalid), .m_local_awready(dma_local_awready),
+        .m_local_wdata(dma_local_wdata), .m_local_wstrb(dma_local_wstrb), .m_local_wlast(dma_local_wlast), .m_local_wvalid(dma_local_wvalid), .m_local_wready(dma_local_wready),
         .m_local_bresp(dma_local_bresp), .m_local_bvalid(dma_local_bvalid), .m_local_bready(dma_local_bready),
-        .m_local_araddr(dma_local_araddr), .m_local_arvalid(dma_local_arvalid), .m_local_arready(dma_local_arready),
-        .m_local_rdata(dma_local_rdata), .m_local_rresp(dma_local_rresp), .m_local_rvalid(dma_local_rvalid), .m_local_rready(dma_local_rready),
-        // Host memory
-        .m_host_awaddr(dma_host_awaddr), .m_host_awvalid(dma_host_awvalid), .m_host_awready(dma_host_awready),
-        .m_host_wdata(dma_host_wdata), .m_host_wstrb(dma_host_wstrb), .m_host_wvalid(dma_host_wvalid), .m_host_wready(dma_host_wready),
+        .m_local_araddr(dma_local_araddr), .m_local_arlen(dma_local_arlen), .m_local_arsize(dma_local_arsize), .m_local_arburst(dma_local_arburst),
+        .m_local_arvalid(dma_local_arvalid), .m_local_arready(dma_local_arready),
+        .m_local_rdata(dma_local_rdata), .m_local_rlast(dma_local_rlast), .m_local_rresp(dma_local_rresp), .m_local_rvalid(dma_local_rvalid), .m_local_rready(dma_local_rready),
+        // Host memory (AXI4 with burst)
+        .m_host_awaddr(dma_host_awaddr), .m_host_awlen(dma_host_awlen), .m_host_awsize(dma_host_awsize), .m_host_awburst(dma_host_awburst),
+        .m_host_awvalid(dma_host_awvalid), .m_host_awready(dma_host_awready),
+        .m_host_wdata(dma_host_wdata), .m_host_wstrb(dma_host_wstrb), .m_host_wlast(dma_host_wlast), .m_host_wvalid(dma_host_wvalid), .m_host_wready(dma_host_wready),
         .m_host_bresp(dma_host_bresp), .m_host_bvalid(dma_host_bvalid), .m_host_bready(dma_host_bready),
-        .m_host_araddr(dma_host_araddr), .m_host_arvalid(dma_host_arvalid), .m_host_arready(dma_host_arready),
-        .m_host_rdata(dma_host_rdata), .m_host_rresp(dma_host_rresp), .m_host_rvalid(dma_host_rvalid), .m_host_rready(dma_host_rready),
+        .m_host_araddr(dma_host_araddr), .m_host_arlen(dma_host_arlen), .m_host_arsize(dma_host_arsize), .m_host_arburst(dma_host_arburst),
+        .m_host_arvalid(dma_host_arvalid), .m_host_arready(dma_host_arready),
+        .m_host_rdata(dma_host_rdata), .m_host_rlast(dma_host_rlast), .m_host_rresp(dma_host_rresp), .m_host_rvalid(dma_host_rvalid), .m_host_rready(dma_host_rready),
         // IRQ
         .irq_req(dma_irq_req)
     );
@@ -415,21 +433,30 @@ module top
                 arb_owner <= 1;
             end
         end else begin
+            // Release on write response or last read beat
             if (arb_owner == 0 && ((ram_bar_bvalid && ram_bar_bready) || (ram_bar_rvalid && ram_bar_rready)))
                 arb_busy <= 0;
-            if (arb_owner == 1 && ((dma_local_bvalid && dma_local_bready) || (dma_local_rvalid && dma_local_rready)))
+            // For DMA, wait for B or RLAST
+            if (arb_owner == 1 && ((dma_local_bvalid && dma_local_bready) || (dma_local_rvalid && dma_local_rready && dma_local_rlast)))
                 arb_busy <= 0;
         end
     end
 
-    // Mux to RAM
+    // Mux to RAM (AXI4 with burst)
     assign ram_awaddr  = arb_owner ? dma_local_awaddr  : ram_bar_awaddr;
+    assign ram_awlen   = arb_owner ? dma_local_awlen   : 8'd0;  // BAR access is single beat
+    assign ram_awsize  = arb_owner ? dma_local_awsize  : 3'd3;  // 8 bytes
+    assign ram_awburst = arb_owner ? dma_local_awburst : 2'b01; // INCR
     assign ram_awvalid = arb_owner ? dma_local_awvalid : ram_bar_awvalid;
     assign ram_wdata   = arb_owner ? dma_local_wdata   : ram_bar_wdata;
     assign ram_wstrb   = arb_owner ? dma_local_wstrb   : ram_bar_wstrb;
+    assign ram_wlast   = arb_owner ? dma_local_wlast   : 1'b1;  // BAR access is always last
     assign ram_wvalid  = arb_owner ? dma_local_wvalid  : ram_bar_wvalid;
     assign ram_bready  = arb_owner ? dma_local_bready  : ram_bar_bready;
     assign ram_araddr  = arb_owner ? dma_local_araddr  : ram_bar_araddr;
+    assign ram_arlen   = arb_owner ? dma_local_arlen   : 8'd0;  // BAR access is single beat
+    assign ram_arsize  = arb_owner ? dma_local_arsize  : 3'd3;  // 8 bytes
+    assign ram_arburst = arb_owner ? dma_local_arburst : 2'b01; // INCR
     assign ram_arvalid = arb_owner ? dma_local_arvalid : ram_bar_arvalid;
     assign ram_rready  = arb_owner ? dma_local_rready  : ram_bar_rready;
 
@@ -449,19 +476,22 @@ module top
     assign dma_local_bvalid  = arb_owner && ram_bvalid;
     assign dma_local_arready = arb_owner && ram_arready;
     assign dma_local_rdata   = ram_rdata;
+    assign dma_local_rlast   = ram_rlast;
     assign dma_local_rresp   = ram_rresp;
     assign dma_local_rvalid  = arb_owner && ram_rvalid;
 
     //=========================================================================
-    // Local RAM (4KB)
+    // Local RAM (4KB) - AXI4 with burst support
     //=========================================================================
     axi_ram #(.DEPTH(512), .ADDR_W(12), .DATA_W(64)) u_ram (
         .clk, .rst_n,
-        .s_axi_awaddr(ram_awaddr[11:0]), .s_axi_awvalid(ram_awvalid), .s_axi_awready(ram_awready),
-        .s_axi_wdata(ram_wdata), .s_axi_wstrb(ram_wstrb), .s_axi_wvalid(ram_wvalid), .s_axi_wready(ram_wready),
+        .s_axi_awaddr(ram_awaddr[11:0]), .s_axi_awlen(ram_awlen), .s_axi_awsize(ram_awsize), .s_axi_awburst(ram_awburst),
+        .s_axi_awvalid(ram_awvalid), .s_axi_awready(ram_awready),
+        .s_axi_wdata(ram_wdata), .s_axi_wstrb(ram_wstrb), .s_axi_wlast(ram_wlast), .s_axi_wvalid(ram_wvalid), .s_axi_wready(ram_wready),
         .s_axi_bresp(ram_bresp), .s_axi_bvalid(ram_bvalid), .s_axi_bready(ram_bready),
-        .s_axi_araddr(ram_araddr[11:0]), .s_axi_arvalid(ram_arvalid), .s_axi_arready(ram_arready),
-        .s_axi_rdata(ram_rdata), .s_axi_rresp(ram_rresp), .s_axi_rvalid(ram_rvalid), .s_axi_rready(ram_rready)
+        .s_axi_araddr(ram_araddr[11:0]), .s_axi_arlen(ram_arlen), .s_axi_arsize(ram_arsize), .s_axi_arburst(ram_arburst),
+        .s_axi_arvalid(ram_arvalid), .s_axi_arready(ram_arready),
+        .s_axi_rdata(ram_rdata), .s_axi_rlast(ram_rlast), .s_axi_rresp(ram_rresp), .s_axi_rvalid(ram_rvalid), .s_axi_rready(ram_rready)
     );
 
     //=========================================================================
