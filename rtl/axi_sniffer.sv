@@ -163,8 +163,11 @@ module axi_sniffer #(
             end
 
             // Capture write data beats
+            // Note: Use axi_awlen if AW is happening on same cycle (pending not yet updated)
             if (w_handshake && capture_ok) begin
-                trace_ram[{write_ptr, 2'd0}] <= {24'b0, pending_awlen, pending_awaddr + {16'b0, wr_beat_num, 3'b0}};
+                trace_ram[{write_ptr, 2'd0}] <= {24'b0, 
+                    (aw_handshake ? axi_awlen : pending_awlen), 
+                    (aw_handshake ? axi_awaddr : pending_awaddr) + {24'b0, wr_beat_num[7:0], 3'b0}};
                 trace_ram[{write_ptr, 2'd1}] <= axi_wdata;
                 trace_ram[{write_ptr, 2'd2}] <= {wr_beat_num, global_timestamp, 16'b0};
                 trace_ram[{write_ptr, 2'd3}] <= {48'b0, axi_wlast, 1'b0, 2'd1, axi_wstrb};  // ch=0(W), phase=1(data)
@@ -221,8 +224,11 @@ module axi_sniffer #(
             end
 
             // Capture read data beats
+            // Note: Use axi_arlen if AR is happening on same cycle (pending not yet updated)
             if (r_handshake && capture_ok) begin
-                trace_ram[{write_ptr, 2'd0}] <= {24'b0, pending_arlen, pending_araddr + {16'b0, rd_beat_num, 3'b0}};
+                trace_ram[{write_ptr, 2'd0}] <= {24'b0, 
+                    (ar_handshake ? axi_arlen : pending_arlen), 
+                    (ar_handshake ? axi_araddr : pending_araddr) + {24'b0, rd_beat_num[7:0], 3'b0}};
                 trace_ram[{write_ptr, 2'd1}] <= axi_rdata;
                 trace_ram[{write_ptr, 2'd2}] <= {rd_beat_num, global_timestamp, 16'b0};
                 trace_ram[{write_ptr, 2'd3}] <= {48'b0, axi_rlast, 1'b1, 2'd1, 6'b0, axi_rresp};  // ch=1(R), phase=1(data)
