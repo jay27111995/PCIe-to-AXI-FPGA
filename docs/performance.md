@@ -10,46 +10,65 @@ Performance measurements, analysis, and optimization roadmap for the PCIe-AXI br
 | Link Speed | 64 GT/s (~63 GB/s theoretical) |
 | Clock Frequency | 500 MHz (2 ns/cycle) |
 | AXI Data Width | 64-bit |
-| TLP Size | 32 bytes (8 DW) |
-| AXI Burst Length | 4 beats |
+| Max Payload Size | 32 bytes (8 DW) |
+| Max Read Request Size | 32 bytes (8 DW) |
 | Outstanding Transactions | 1 |
 
-## Hardware Measurements (Agilex 7 @ 500 MHz)
+**Reference:** Intel R-Tile Performance Design Example achieves ~59 GB/s read/write on Gen5 x16.
 
-**Build:** 0x0D (commit 9e183aa)
+## Measurement Methodology
 
-**Measurement methodology:**
-- **Wall clock**: `clock_gettime(CLOCK_MONOTONIC)` on host, averaged over 1000 iterations. Measures total time including software overhead, PCIe traversal, and FPGA processing.
-- **FPGA internal**: Sniffer timestamp deltas (500 MHz clock = 2 ns resolution). Measures only FPGA-side processing.
+### Throughput (GB/s)
+Standard PCIe throughput measurement:
+1. Configure transfer size and outstanding transaction count
+2. Start timer, initiate N transfers
+3. Wait for all completions
+4. Calculate: `throughput = (N × transfer_size) / elapsed_time`
 
-### Host → FPGA (BAR MMIO, DMA H2C)
+Measure separately for:
+- **Write throughput**: Posted MWr transactions (no completion)
+- **Read throughput**: MRd + CplD round-trip
+- **Bidirectional**: Simultaneous read + write
 
-| Metric | Value | Method | Notes |
-|--------|-------|--------|-------|
-| BAR MMIO write | ~400-500 ns | Wall clock | Posted write, no completion |
-| BAR MMIO read | ~850-900 ns | Wall clock | Full round-trip |
-| DMA H2C (64B) | ~11 μs | Wall clock | Start command → completion status |
+### Latency
+- **Host-side**: `clock_gettime(CLOCK_MONOTONIC)` before/after MMIO access, averaged over 1000+ iterations
+- **FPGA-side**: Sniffer timestamp delta between RX TLP and TX response (2 ns resolution at 500 MHz)
 
-### FPGA → Host (DMA C2H, Memory Read)
+### DMA Transfer Time
+Wall clock from DMA start command to completion status, includes:
+- Descriptor setup
+- PCIe transaction(s)
+- Completion polling overhead
 
-| Metric | Value | Method | Notes |
-|--------|-------|--------|-------|
-| DMA C2H (256B) | ~1.5 μs | Wall clock | Start command → completion status |
-| Host memory read | ~3-4 μs | Sniffer | MRd TX → CplD RX timestamps |
+## Hardware Measurements
 
-### FPGA Internal
+**Build:** 0x0D (commit 9e183aa)  
+**Platform:** Agilex 7 FPGA @ 500 MHz, host system TBD
 
-| Metric | Value | Method | Notes |
-|--------|-------|--------|-------|
-| BAR MRd → CplD | 10 ns (5 cycles) | Sniffer | RX MRd → TX CplD |
-| AXI write (W→B) | ~2 ns | Sniffer | W handshake → B response |
-| AXI read (AR→R) | ~4 ns | Sniffer | AR handshake → R response |
+### Latency
 
-### TODO: Detailed DMA Breakdown
+| Metric | Value | Method |
+|--------|-------|--------|
+| BAR MMIO read (host round-trip) | ~850-900 ns | Host wall clock |
+| BAR MMIO write (posted) | ~400-500 ns | Host wall clock |
+| FPGA MRd → CplD | 10 ns (5 cycles) | Sniffer timestamps |
+| AXI write W→B | ~2 ns (1 cycle) | Sniffer timestamps |
+| AXI read AR→R | ~4 ns (2 cycles) | Sniffer timestamps |
 
-Need to capture sniffer traces during DMA to measure:
-- H2C: MRd TX time, CplD RX time, AXI write to local RAM time
-- C2H: AXI read from local RAM, MWr TX time
+### DMA Transfer Time
+
+| Transfer | Size | Time | Method |
+|----------|------|------|--------|
+| H2C (Host → FPGA) | 64B | ~11 μs | Host wall clock |
+| C2H (FPGA → Host) | 256B | ~1.5 μs | Host wall clock |
+| Host memory read | - | ~3-4 μs | Sniffer (MRd TX → CplD RX) |
+
+### Throughput
+
+**TODO:** Implement sustained throughput measurement with:
+- Varying payload sizes (32B, 64B, 128B, 256B)
+- Multiple outstanding transactions
+- Separate read/write/bidirectional tests
 
 ## Efficiency Analysis
 
@@ -60,85 +79,55 @@ Payload: 32 bytes
 Efficiency: 32 / (32 + 20) = 61.5%
 ```
 
-**Why utilization is low:**
+**Bottlenecks:**
 1. Single outstanding transaction (waiting for each completion)
-2. Small TLP size (32 bytes)
+2. Small payload size (32 bytes vs 256B max)
 3. 64-bit AXI vs 512-bit AVST native interface
 
 ## Optimization Roadmap
 
-### Phase 1: Larger TLPs (Easy)
-Increase TLP payload from 32B to 128B or 256B.
+### Phase 1: Larger Payloads (Easy)
+Increase Max Payload Size from 32B to 128B or 256B.
 
-| TLP Size | Beats | Efficiency | Expected Improvement |
-|----------|-------|------------|---------------------|
+| Payload | Beats | Efficiency | Expected Gain |
+|---------|-------|------------|---------------|
 | 32B | 4 | 61.5% | Baseline |
 | 64B | 8 | 76.2% | ~1.2x |
 | 128B | 16 | 86.5% | ~1.4x |
 | 256B | 32 | 92.7% | ~1.5x |
 
-**Changes required:**
-- `dma_engine.sv`: Increase DEFAULT_BURST_LEN
-- `sim_server.cpp`: Handle larger CplD payloads
-- Verify R-Tile Max Payload Size setting
-
-### Phase 2: Multiple Outstanding Transactions (Medium)
+### Phase 2: Multiple Outstanding (Medium)
 Issue multiple MRd requests before waiting for completions.
 
-**Benefits:** Hide memory latency, 2-4x throughput improvement
-
-**Changes required:**
-- Tag pool management (8-16 tags)
-- Completion reorder buffer
-- Track bytes outstanding vs completion credits
+**Expected gain:** 2-4x throughput by hiding memory latency
 
 ### Phase 3: Wider Datapath (Hard)
 Use native 512-bit AVST interface instead of 64-bit AXI.
 
-**Benefits:** 8x more data per clock cycle
-
-**Changes required:**
-- Major RTL rewrite of pcie_axi_bridge
-- Width conversion for 64-bit AXI peripherals
-- Update all sniffers and testbenches
+**Expected gain:** Up to 8x by matching R-Tile native width
 
 ### Phase 4: Scatter-Gather DMA (Medium)
 Descriptor-based transfers for zero-copy I/O.
-
-**Benefits:** No intermediate copies, continuous streaming
-
-**Changes required:**
-- Descriptor ring in BAR memory
-- Descriptor fetch engine
-- Completion writeback
 
 ## Timing Analysis History
 
 | Build | Revision | Setup Slack | Notes |
 |-------|----------|-------------|-------|
 | 0x0D | 9e183aa | - | Baseline |
-| 0x0E | b6a816b | -1.621 ns | Expanded sniffers (256 entries) caused timing failure |
-| 0x0F | b2bf013 | TBD | Block RAM fix for sniffer read path |
-
-### Build 0x0E Timing Failure
-
-**Worst path:** `u_dma.u_h2c.m_host_araddr[17]` → `u_axi_master_sniffer.s_rdata[17]`
-
-**Root cause:** AXI master sniffer with 256 entries created 1024-entry × 64-bit combinational read mux (6 logic levels, 3.6 ns data delay).
-
-**Fix:** Changed to M20K block RAM with 2-cycle pipelined read.
+| 0x0E | b6a816b | -1.621 ns | Expanded sniffers caused timing failure |
+| 0x0F | b2bf013 | TBD | Block RAM fix |
 
 ## Test Commands
 
 ```bash
-# Hardware latency test
+# Latency test
 sudo ./dump_debug 0000:b1:00.0 latency
 
-# DMA throughput test
+# DMA transfer test
 sudo ./dma_test 0000:b1:00.0 h2c 256
 sudo ./dma_test 0000:b1:00.0 c2h 256
 
-# Capture and analyze traces
+# Capture sniffer traces
 sudo ./dump_debug 0000:b1:00.0 start
 sudo ./dma_test 0000:b1:00.0 c2h 64
 sudo ./dump_debug 0000:b1:00.0 dma 20
