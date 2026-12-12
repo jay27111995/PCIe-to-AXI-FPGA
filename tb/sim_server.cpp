@@ -9,7 +9,7 @@
 //   -v: verbose mode (print all transactions)
 //   -s: socket path (default: /tmp/pcie_sim.sock)
 
-#include "../host/sim_protocol.h"
+#include "sim_protocol.h"
 #include "Vtop.h"
 #include "Vtop___024root.h" // For internal signals
 #include <verilated.h>

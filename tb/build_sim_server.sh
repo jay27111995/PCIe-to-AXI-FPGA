@@ -15,7 +15,7 @@ verilator --cc --exe -Wall -Wno-fatal --top-module top \
     ../rtl/axi_sniffer.sv \
     ../rtl/top.sv \
     sim_server.cpp \
-    -CFLAGS "-I../host"
+    -CFLAGS "-I../../host/lib"
 
 # Build
 make -C obj_dir -f Vtop.mk
