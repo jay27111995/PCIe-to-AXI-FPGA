@@ -1,5 +1,5 @@
 //-----------------------------------------------------------------------------
-// axi_sniffer.sv - Simple RAM-based AXI Bus Trace
+// axi_sniffer.sv - AXI4 Bus Trace with Burst Support
 //
 // Direct 64-bit AXI interface - host reads RAM directly.
 // Used for both AXI Slave (BAR access) and AXI Master (DMA) sniffing.
@@ -16,10 +16,14 @@
 //   0x040-0x7FF: trace entries (64 entries x 32 bytes each)
 //
 // Trace entry format (256 bits = 4 QWs = 32 bytes):
-//   QW0 [63:0]:    {32'b0, addr[31:0]}
+//   QW0 [63:0]:    {24'b0, arlen/awlen[7:0], addr[31:0]}
 //   QW1 [127:64]:  data[63:0]
-//   QW2 [191:128]: {reserved, timestamp[31:0]}
-//   QW3 [255:192]: {reserved, channel, phase, strb_resp[7:0]}
+//   QW2 [191:128]: {beat_num[15:0], timestamp[31:0], 16'b0}
+//   QW3 [255:192]: {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
+//
+// Channel: 0=Write, 1=Read
+// Phase: 0=addr (AW/AR), 1=data (W/Rdata), 2=resp (B)
+// last: wlast or rlast flag
 //-----------------------------------------------------------------------------
 module axi_sniffer #(
     parameter DEPTH = 64
@@ -30,24 +34,28 @@ module axi_sniffer #(
     // Global timestamp
     input  logic [31:0] global_timestamp,
 
-    // Snoop AXI Write Channel
+    // Snoop AXI Write Channel (AXI4 with burst)
     input  logic [31:0] axi_awaddr,
+    input  logic [7:0]  axi_awlen,     // Burst length - 1
     input  logic        axi_awvalid,
     input  logic        axi_awready,
     input  logic [63:0] axi_wdata,
     input  logic [7:0]  axi_wstrb,
+    input  logic        axi_wlast,     // Last write beat
     input  logic        axi_wvalid,
     input  logic        axi_wready,
     input  logic [1:0]  axi_bresp,
     input  logic        axi_bvalid,
     input  logic        axi_bready,
 
-    // Snoop AXI Read Channel
+    // Snoop AXI Read Channel (AXI4 with burst)
     input  logic [31:0] axi_araddr,
+    input  logic [7:0]  axi_arlen,     // Burst length - 1
     input  logic        axi_arvalid,
     input  logic        axi_arready,
     input  logic [63:0] axi_rdata,
     input  logic [1:0]  axi_rresp,
+    input  logic        axi_rlast,     // Last read beat
     input  logic        axi_rvalid,
     input  logic        axi_rready,
 
@@ -80,9 +88,17 @@ module axi_sniffer #(
     logic [PTR_W:0] entry_count;
     logic [31:0] aw_count, ar_count;
 
-    // Pending AW address
+    // Pending AW info for pairing with W beats
     logic [31:0] pending_awaddr;
-    logic pending_awvalid;
+    logic [7:0]  pending_awlen;
+    logic        pending_awvalid;
+    logic [15:0] wr_beat_num;      // Current write beat number
+
+    // Pending AR info for pairing with R beats
+    logic [31:0] pending_araddr;
+    logic [7:0]  pending_arlen;
+    logic        pending_arvalid;
+    logic [15:0] rd_beat_num;      // Current read beat number
 
     //=========================================================================
     // Trace RAM: 64 entries x 4 QWs = 256 x 64-bit words
@@ -103,7 +119,7 @@ module axi_sniffer #(
     //=========================================================================
     // Capture logic
     // Channel encoding: 0=write, 1=read
-    // Phase encoding: 0=addr/req (AW/AR), 1=data (W), 2=resp (B/R)
+    // Phase encoding: 0=addr/req (AW/AR), 1=data (W/Rdata), 2=resp (B)
     //=========================================================================
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -114,66 +130,122 @@ module axi_sniffer #(
             aw_count <= 0;
             ar_count <= 0;
             pending_awaddr <= 0;
+            pending_awlen <= 0;
             pending_awvalid <= 0;
+            pending_araddr <= 0;
+            pending_arlen <= 0;
+            pending_arvalid <= 0;
+            wr_beat_num <= 0;
+            rd_beat_num <= 0;
         end else begin
-            // Track AW for pairing with W
+            //=================================================================
+            // Write Channel Tracking
+            //=================================================================
+            
+            // Track AW for pairing with W beats
             if (aw_handshake) begin
                 pending_awaddr <= axi_awaddr;
+                pending_awlen <= axi_awlen;
                 pending_awvalid <= 1;
                 aw_count <= aw_count + 1;
-            end
-
-            // Capture write data (on W handshake, use pending or current AW addr)
-            if (w_handshake && capture_ok) begin
-                trace_ram[{write_ptr, 2'd0}] <= {32'b0, pending_awvalid ? pending_awaddr : axi_awaddr};
-                trace_ram[{write_ptr, 2'd1}] <= axi_wdata;
-                trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
-                trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd1, 1'b0, 1'b0, axi_wstrb};  // ch=0(W), phase=1(data)
-                pending_awvalid <= 0;
-                write_ptr <= write_ptr + 1;
-                if (entry_count < DEPTH) entry_count <= entry_count + 1;
-                if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
-            end else if (w_handshake) begin
-                pending_awvalid <= 0;
-            end
-
-            // Capture write response (B channel)
-            if (b_handshake && capture_ok) begin
-                trace_ram[{write_ptr, 2'd0}] <= 64'b0;  // No address for response
-                trace_ram[{write_ptr, 2'd1}] <= 64'b0;  // No data for B
-                trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
-                trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd2, 1'b0, 1'b0, 6'b0, axi_bresp};  // ch=0(W), phase=2(resp)
-                write_ptr <= write_ptr + 1;
-                if (entry_count < DEPTH) entry_count <= entry_count + 1;
-                if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
-            end
-
-            // Capture read request
-            if (ar_handshake) begin
-                ar_count <= ar_count + 1;
+                wr_beat_num <= 0;
+                
+                // Capture AW phase
                 if (capture_ok) begin
-                    trace_ram[{write_ptr, 2'd0}] <= {32'b0, axi_araddr};
-                    trace_ram[{write_ptr, 2'd1}] <= 64'b0;
-                    trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
-                    trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd0, 1'b1, 1'b0, 8'b0};  // ch=1(R), phase=0(addr)
+                    trace_ram[{write_ptr, 2'd0}] <= {24'b0, axi_awlen, axi_awaddr};
+                    trace_ram[{write_ptr, 2'd1}] <= 64'b0;  // No data for AW
+                    trace_ram[{write_ptr, 2'd2}] <= {16'b0, global_timestamp, 16'b0};
+                    trace_ram[{write_ptr, 2'd3}] <= {48'b0, 1'b0, 1'b0, 2'd0, 8'b0};  // ch=0(W), phase=0(addr)
                     write_ptr <= write_ptr + 1;
                     if (entry_count < DEPTH) entry_count <= entry_count + 1;
                     if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
                 end
             end
 
-            // Capture read response
-            if (r_handshake && capture_ok) begin
+            // Capture write data beats
+            if (w_handshake && capture_ok) begin
+                trace_ram[{write_ptr, 2'd0}] <= {24'b0, pending_awlen, pending_awaddr + {16'b0, wr_beat_num, 3'b0}};
+                trace_ram[{write_ptr, 2'd1}] <= axi_wdata;
+                trace_ram[{write_ptr, 2'd2}] <= {wr_beat_num, global_timestamp, 16'b0};
+                trace_ram[{write_ptr, 2'd3}] <= {48'b0, axi_wlast, 1'b0, 2'd1, axi_wstrb};  // ch=0(W), phase=1(data)
+                write_ptr <= write_ptr + 1;
+                if (entry_count < DEPTH) entry_count <= entry_count + 1;
+                if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
+                
+                wr_beat_num <= wr_beat_num + 1;
+                if (axi_wlast) begin
+                    pending_awvalid <= 0;
+                    wr_beat_num <= 0;
+                end
+            end else if (w_handshake) begin
+                // Not capturing but still track state
+                wr_beat_num <= wr_beat_num + 1;
+                if (axi_wlast) begin
+                    pending_awvalid <= 0;
+                    wr_beat_num <= 0;
+                end
+            end
+
+            // Capture write response (B channel)
+            if (b_handshake && capture_ok) begin
                 trace_ram[{write_ptr, 2'd0}] <= 64'b0;  // No address for response
-                trace_ram[{write_ptr, 2'd1}] <= axi_rdata;
-                trace_ram[{write_ptr, 2'd2}] <= {32'b0, global_timestamp};
-                trace_ram[{write_ptr, 2'd3}] <= {52'b0, 2'd2, 1'b1, 1'b0, 6'b0, axi_rresp};  // ch=1(R), phase=2(resp)
+                trace_ram[{write_ptr, 2'd1}] <= 64'b0;  // No data for B
+                trace_ram[{write_ptr, 2'd2}] <= {16'b0, global_timestamp, 16'b0};
+                trace_ram[{write_ptr, 2'd3}] <= {48'b0, 1'b0, 1'b0, 2'd2, 6'b0, axi_bresp};  // ch=0(W), phase=2(resp)
                 write_ptr <= write_ptr + 1;
                 if (entry_count < DEPTH) entry_count <= entry_count + 1;
                 if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
             end
 
+            //=================================================================
+            // Read Channel Tracking
+            //=================================================================
+            
+            // Capture read request (AR)
+            if (ar_handshake) begin
+                pending_araddr <= axi_araddr;
+                pending_arlen <= axi_arlen;
+                pending_arvalid <= 1;
+                ar_count <= ar_count + 1;
+                rd_beat_num <= 0;
+                
+                if (capture_ok) begin
+                    trace_ram[{write_ptr, 2'd0}] <= {24'b0, axi_arlen, axi_araddr};
+                    trace_ram[{write_ptr, 2'd1}] <= 64'b0;
+                    trace_ram[{write_ptr, 2'd2}] <= {16'b0, global_timestamp, 16'b0};
+                    trace_ram[{write_ptr, 2'd3}] <= {48'b0, 1'b0, 1'b1, 2'd0, 8'b0};  // ch=1(R), phase=0(addr)
+                    write_ptr <= write_ptr + 1;
+                    if (entry_count < DEPTH) entry_count <= entry_count + 1;
+                    if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
+                end
+            end
+
+            // Capture read data beats
+            if (r_handshake && capture_ok) begin
+                trace_ram[{write_ptr, 2'd0}] <= {24'b0, pending_arlen, pending_araddr + {16'b0, rd_beat_num, 3'b0}};
+                trace_ram[{write_ptr, 2'd1}] <= axi_rdata;
+                trace_ram[{write_ptr, 2'd2}] <= {rd_beat_num, global_timestamp, 16'b0};
+                trace_ram[{write_ptr, 2'd3}] <= {48'b0, axi_rlast, 1'b1, 2'd1, 6'b0, axi_rresp};  // ch=1(R), phase=1(data)
+                write_ptr <= write_ptr + 1;
+                if (entry_count < DEPTH) entry_count <= entry_count + 1;
+                if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
+                
+                rd_beat_num <= rd_beat_num + 1;
+                if (axi_rlast) begin
+                    pending_arvalid <= 0;
+                    rd_beat_num <= 0;
+                end
+            end else if (r_handshake) begin
+                rd_beat_num <= rd_beat_num + 1;
+                if (axi_rlast) begin
+                    pending_arvalid <= 0;
+                    rd_beat_num <= 0;
+                end
+            end
+
+            //=================================================================
             // Control writes
+            //=================================================================
             if (s_awvalid && s_wvalid && s_awaddr[10:3] == 0) begin
                 if (s_wdata[0]) running <= 1;  // start
                 if (s_wdata[1]) running <= 0;  // stop
@@ -183,6 +255,8 @@ module axi_sniffer #(
                     full <= 0;
                     aw_count <= 0;
                     ar_count <= 0;
+                    wr_beat_num <= 0;
+                    rd_beat_num <= 0;
                 end
             end
         end

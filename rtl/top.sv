@@ -244,22 +244,26 @@ module top
     axi_sniffer #(.DEPTH(64)) u_axi_slave_sniffer (
         .clk, .rst_n,
         .global_timestamp,
-        // Snoop bridge AXI bus
+        // Snoop bridge AXI bus (AXI-Lite, no burst - tie off)
         .axi_awaddr(brg_awaddr),
+        .axi_awlen(8'd0),           // Single beat
         .axi_awvalid(brg_awvalid),
         .axi_awready(brg_awready),
         .axi_wdata(brg_wdata),
         .axi_wstrb(brg_wstrb),
+        .axi_wlast(1'b1),           // Always last
         .axi_wvalid(brg_wvalid),
         .axi_wready(brg_wready),
         .axi_bresp(brg_bresp),
         .axi_bvalid(brg_bvalid),
         .axi_bready(brg_bready),
         .axi_araddr(brg_araddr),
+        .axi_arlen(8'd0),           // Single beat
         .axi_arvalid(brg_arvalid),
         .axi_arready(brg_arready),
         .axi_rdata(brg_rdata_mux),
         .axi_rresp(brg_rresp_mux),
+        .axi_rlast(1'b1),           // Always last
         .axi_rvalid(brg_rvalid_mux),
         .axi_rready(brg_rready),
         // Control interface
@@ -289,22 +293,26 @@ module top
     axi_sniffer #(.DEPTH(64)) u_axi_master_sniffer (
         .clk, .rst_n,
         .global_timestamp,
-        // Snoop DMA -> host AXI bus
+        // Snoop DMA -> host AXI bus (AXI4 with burst)
         .axi_awaddr(dma_host_awaddr[31:0]),
+        .axi_awlen(dma_host_awlen),
         .axi_awvalid(dma_host_awvalid),
         .axi_awready(dma_host_awready),
         .axi_wdata(dma_host_wdata),
         .axi_wstrb(dma_host_wstrb),
+        .axi_wlast(dma_host_wlast),
         .axi_wvalid(dma_host_wvalid),
         .axi_wready(dma_host_wready),
         .axi_bresp(dma_host_bresp),
         .axi_bvalid(dma_host_bvalid),
         .axi_bready(dma_host_bready),
         .axi_araddr(dma_host_araddr[31:0]),
+        .axi_arlen(dma_host_arlen),
         .axi_arvalid(dma_host_arvalid),
         .axi_arready(dma_host_arready),
         .axi_rdata(dma_host_rdata),
         .axi_rresp(dma_host_rresp),
+        .axi_rlast(dma_host_rlast),
         .axi_rvalid(dma_host_rvalid),
         .axi_rready(dma_host_rready),
         // Control interface
