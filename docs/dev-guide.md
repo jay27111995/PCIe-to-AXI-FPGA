@@ -12,8 +12,10 @@ When making changes to the RTL, **always follow this sequence**:
 3. Run unit tests
 4. Update integration testbench (if needed)
 5. Run integration tests
-6. Run all regression tests
-7. Commit and push
+6. Update host tools (if interface/format changed)
+7. Run co-simulation tests (host tools + sim_server)
+8. Run all regression tests
+9. Commit and push
 ```
 
 ## Test Hierarchy
@@ -60,7 +62,31 @@ Test the complete system with PCIe TLP simulation.
 - When adding new features visible to host
 - When changing memory map or register layout
 
-### Level 3: Regression + Benchmarks
+### Level 3: Co-Simulation Tests (Host Tools + RTL)
+
+Test host tools against simulated RTL via socket connection.
+
+| Test | Command | Description |
+|------|---------|-------------|
+| Co-sim | `./sim_server` + `./dump_debug sim test` | Full host-to-RTL validation |
+
+**How to run:**
+```bash
+# Terminal 1: Start sim_server
+cd tb && ./sim_server -v
+
+# Terminal 2: Run host tools against simulation
+cd host && ./dump_debug sim test
+cd host && ./dump_debug sim axi_mst   # Check AXI master sniffer
+cd host && ./dma_test sim h2c 64      # Test DMA
+```
+
+**When to update:**
+- When changing register maps or memory layouts
+- When changing trace/sniffer output formats
+- When adding new host tool commands
+
+### Level 4: Regression + Benchmarks
 
 Full regression suite with performance measurements.
 
