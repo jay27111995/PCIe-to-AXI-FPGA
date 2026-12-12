@@ -598,16 +598,16 @@ int main(int argc, char **argv) {
 
   // Test 12: AXI Slave Sniffer (watches BAR access)
   printf("Test 12: AXI Slave Sniffer\n");
-  // Clear and start AXI slave sniffer at 0x3000
-  send_mwr(0x3000, 0x4); // Clear
+  // Clear and start AXI slave sniffer at 0x4000
+  send_mwr(0x4000, 0x4); // Clear
   for (int i = 0; i < 10; i++)
     tick();
-  send_mwr(0x3000, 0x1); // Start
+  send_mwr(0x4000, 0x1); // Start
   for (int i = 0; i < 10; i++)
     tick();
 
   // Check running
-  send_mrd(0x3000, 0x81);
+  send_mrd(0x4000, 0x81);
   if (wait_cpld_any(0x81, &status_data)) {
     bool running = status_data & 1;
     printf("    Status: 0x%lx, running=%d\n", status_data, running);
@@ -628,11 +628,11 @@ int main(int argc, char **argv) {
     tick();
 
   // Stop and check entry count
-  send_mwr(0x3000, 0x2); // Stop
+  send_mwr(0x4000, 0x2); // Stop
   for (int i = 0; i < 10; i++)
     tick();
 
-  send_mrd(0x3010, 0x82); // Read entry_count
+  send_mrd(0x4010, 0x82); // Read entry_count
   if (wait_cpld_any(0x82, &status_data)) {
     printf("    Entry count: %lu\n", status_data);
     if (status_data > 0) {
@@ -650,16 +650,16 @@ int main(int argc, char **argv) {
 test13:
   // Test 13: AXI Master Sniffer (watches DMA to host)
   printf("Test 13: AXI Master Sniffer\n");
-  // Clear and start AXI master sniffer at 0x3800
-  send_mwr(0x3800, 0x4); // Clear
+  // Clear and start AXI master sniffer at 0x6000
+  send_mwr(0x6000, 0x4); // Clear
   for (int i = 0; i < 10; i++)
     tick();
-  send_mwr(0x3800, 0x1); // Start
+  send_mwr(0x6000, 0x1); // Start
   for (int i = 0; i < 10; i++)
     tick();
 
   // Check running
-  send_mrd(0x3800, 0x83);
+  send_mrd(0x6000, 0x83);
   if (wait_cpld_any(0x83, &status_data)) {
     bool running = status_data & 1;
     printf("    Status: 0x%lx, running=%d\n", status_data, running);
@@ -694,42 +694,42 @@ test13:
     tick(); // Wait longer for DMA
 
   // Stop and check counts
-  send_mwr(0x3800, 0x2); // Stop
+  send_mwr(0x6000, 0x2); // Stop
   for (int i = 0; i < 10; i++)
     tick();
 
   // Check aw_count (AW transactions seen)
-  send_mrd(0x3818, 0x85); // Read aw_count
+  send_mrd(0x6018, 0x85); // Read aw_count
   if (wait_cpld_any(0x85, &status_data)) {
     printf("    AW count: %lu\n", status_data);
   }
 
-  send_mrd(0x3810, 0x84); // Read entry_count
+  send_mrd(0x6010, 0x84); // Read entry_count
   if (wait_cpld_any(0x84, &status_data)) {
     printf("    Entry count: %lu\n", status_data);
     if (status_data > 0) {
       // Read first trace entry to verify new burst fields
-      // Entry 0 is at 0x3840 (0x3800 + 0x40)
+      // Entry 0 is at 0x6040 (0x6000 + 0x40)
       // QW0: {24'b0, len[7:0], addr[31:0]}
       // QW2: {beat_num[15:0], timestamp[31:0], 16'b0}
       // QW3: {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
       
       uint64_t qw0, qw2, qw3;
-      send_mrd(0x3840, 0x86);  // QW0
+      send_mrd(0x6040, 0x86);  // QW0
       if (wait_cpld_any(0x86, &qw0)) {
         uint32_t addr = qw0 & 0xFFFFFFFF;
         uint8_t len = (qw0 >> 32) & 0xFF;
         printf("    Entry 0 QW0: addr=0x%08x, len=%d (burst=%d beats)\n", addr, len, len + 1);
       }
       
-      send_mrd(0x3850, 0x87);  // QW2
+      send_mrd(0x6050, 0x87);  // QW2
       if (wait_cpld_any(0x87, &qw2)) {
         uint32_t timestamp = (qw2 >> 16) & 0xFFFFFFFF;
         uint16_t beat_num = (qw2 >> 48) & 0xFFFF;
         printf("    Entry 0 QW2: timestamp=%u, beat_num=%d\n", timestamp, beat_num);
       }
       
-      send_mrd(0x3858, 0x88);  // QW3
+      send_mrd(0x6058, 0x88);  // QW3
       if (wait_cpld_any(0x88, &qw3)) {
         uint8_t strb_resp = qw3 & 0xFF;
         uint8_t phase = (qw3 >> 8) & 0x3;
