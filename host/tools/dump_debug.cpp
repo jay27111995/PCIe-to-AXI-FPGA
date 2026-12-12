@@ -1,10 +1,10 @@
 //=============================================================================
 // dump_debug.cpp - Debug tool for PCIe-AXI Bridge with 3 Sniffers
 //
-// New Memory Map (refactored 2024-11-25):
-//   PCIe Sniffer (0x2000-0x2FFF): 32 entries x 64 bytes
-//   AXI Slave Sniffer (0x3000-0x37FF): 64 entries x 32 bytes
-//   AXI Master Sniffer (0x3800-0x3FFF): 64 entries x 32 bytes
+// Memory Map (expanded 2024-12-12):
+//   PCIe Sniffer (0x2000-0x3FFF): 128 entries x 64 bytes
+//   AXI Slave Sniffer (0x4000-0x5FFF): 128 entries x 32 bytes
+//   AXI Master Sniffer (0x6000-0x7FFF): 256 entries x 32 bytes
 //
 // Usage:
 //   ./dump_debug <device> [command] [args]
@@ -32,7 +32,7 @@
 //   0x028: timestamp
 //   0x040-0x07F: last RX TLP (hdr + data)
 //   0x080-0x0BF: last TX TLP (hdr + data)
-//   0x100+: trace entries (32 entries x 64 bytes = 8 QWs each)
+//   0x100+: trace entries (128 entries x 64 bytes = 8 QWs each)
 //=============================================================================
 #define PCIE_BASE 0x2000
 #define PCIE_STATUS (PCIE_BASE + 0x000)
@@ -44,20 +44,20 @@
 #define PCIE_LAST_RX (PCIE_BASE + 0x040)
 #define PCIE_LAST_TX (PCIE_BASE + 0x080)
 #define PCIE_TRACE (PCIE_BASE + 0x100)
-#define PCIE_DEPTH 32
+#define PCIE_DEPTH 128
 #define PCIE_ENTRY_SIZE 64 // bytes per entry (8 QWs)
 
 //=============================================================================
-// AXI Slave Sniffer Memory Map (0x3000 base)
+// AXI Slave Sniffer Memory Map (0x4000 base)
 //   0x000: control/status
 //   0x008: write_ptr
 //   0x010: entry_count
 //   0x018: aw_count
 //   0x020: ar_count
 //   0x028: timestamp
-//   0x040+: trace entries (64 entries x 32 bytes = 4 QWs each)
+//   0x040+: trace entries (128 entries x 32 bytes = 4 QWs each)
 //=============================================================================
-#define AXI_SLV_BASE 0x3000
+#define AXI_SLV_BASE 0x4000
 #define AXI_SLV_STATUS (AXI_SLV_BASE + 0x000)
 #define AXI_SLV_WRITE_PTR (AXI_SLV_BASE + 0x008)
 #define AXI_SLV_ENTRY_COUNT (AXI_SLV_BASE + 0x010)
@@ -65,13 +65,13 @@
 #define AXI_SLV_AR_COUNT (AXI_SLV_BASE + 0x020)
 #define AXI_SLV_TIMESTAMP (AXI_SLV_BASE + 0x028)
 #define AXI_SLV_TRACE (AXI_SLV_BASE + 0x040)
-#define AXI_SLV_DEPTH 64
+#define AXI_SLV_DEPTH 128
 #define AXI_SLV_ENTRY_SIZE 32 // bytes per entry (4 QWs)
 
 //=============================================================================
-// AXI Master Sniffer Memory Map (0x3800 base)
+// AXI Master Sniffer Memory Map (0x6000 base)
 //=============================================================================
-#define AXI_MST_BASE 0x3800
+#define AXI_MST_BASE 0x6000
 #define AXI_MST_STATUS (AXI_MST_BASE + 0x000)
 #define AXI_MST_WRITE_PTR (AXI_MST_BASE + 0x008)
 #define AXI_MST_ENTRY_COUNT (AXI_MST_BASE + 0x010)
@@ -79,7 +79,7 @@
 #define AXI_MST_AR_COUNT (AXI_MST_BASE + 0x020)
 #define AXI_MST_TIMESTAMP (AXI_MST_BASE + 0x028)
 #define AXI_MST_TRACE (AXI_MST_BASE + 0x040)
-#define AXI_MST_DEPTH 64
+#define AXI_MST_DEPTH 256
 #define AXI_MST_ENTRY_SIZE 32
 
 // Control bits (same for all sniffers)

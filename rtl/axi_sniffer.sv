@@ -60,14 +60,14 @@ module axi_sniffer #(
     input  logic        axi_rready,
 
     // AXI-lite interface (directly from bridge)
-    input  logic [10:0] s_araddr,
+    input  logic [12:0] s_araddr,
     input  logic        s_arvalid,
     output logic        s_arready,
     output logic [63:0] s_rdata,
     output logic        s_rvalid,
     input  logic        s_rready,
 
-    input  logic [10:0] s_awaddr,
+    input  logic [12:0] s_awaddr,
     input  logic [63:0] s_wdata,
     input  logic        s_awvalid,
     input  logic        s_wvalid,
@@ -246,7 +246,7 @@ module axi_sniffer #(
             //=================================================================
             // Control writes
             //=================================================================
-            if (s_awvalid && s_wvalid && s_awaddr[10:3] == 0) begin
+            if (s_awvalid && s_wvalid && s_awaddr[12:3] == 0) begin
                 if (s_wdata[0]) running <= 1;  // start
                 if (s_wdata[1]) running <= 0;  // stop
                 if (s_wdata[2]) begin          // clear
@@ -285,7 +285,7 @@ module axi_sniffer #(
     //=========================================================================
     logic [63:0] rdata_next;
     logic rd_pending;
-    logic [10:0] rd_addr;
+    logic [12:0] rd_addr;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -312,24 +312,23 @@ module axi_sniffer #(
     always_comb begin
         rdata_next = 64'hDEAD_0002;  // Default for debug
 
-        if (rd_addr < 11'h040) begin
+        if (rd_addr < 13'h040) begin
             // Status registers 0x000-0x03F
             case (rd_addr[5:3])
-                3'd0: rdata_next = {62'b0, full, running};          // 0x000
-                3'd1: rdata_next = {58'b0, write_ptr};              // 0x008
-                3'd2: rdata_next = {57'b0, entry_count};            // 0x010
-                3'd3: rdata_next = {32'b0, aw_count};               // 0x018
-                3'd4: rdata_next = {32'b0, ar_count};               // 0x020
-                3'd5: rdata_next = {32'b0, global_timestamp};       // 0x028
+                3'd0: rdata_next = {62'b0, full, running};                    // 0x000
+                3'd1: rdata_next = {{(58-PTR_W){1'b0}}, write_ptr};           // 0x008
+                3'd2: rdata_next = {{(57-PTR_W){1'b0}}, entry_count};         // 0x010
+                3'd3: rdata_next = {32'b0, aw_count};                         // 0x018
+                3'd4: rdata_next = {32'b0, ar_count};                         // 0x020
+                3'd5: rdata_next = {32'b0, global_timestamp};                 // 0x028
                 default: rdata_next = 64'b0;
             endcase
         end else begin
             // Trace RAM 0x040+
             // Entry N at 0x040 + N*0x20, QW M at offset M*8
-            // rd_addr[10:5] = entry index (0-63)
-            // rd_addr[4:3] = QW index (0-3)
-            if (rd_addr >= 11'h040) begin
-                rdata_next = trace_ram[{rd_addr[10:5] - 6'd2, rd_addr[4:3]}];
+            // Calculate: entry_idx = (addr - 0x40) >> 5, qw_idx = (addr >> 3) & 3
+            if (rd_addr >= 13'h040) begin
+                rdata_next = trace_ram[{PTR_W'((rd_addr - 13'h040) >> 5), rd_addr[4:3]}];
             end
         end
     end

@@ -182,22 +182,27 @@ module top
     end
 
     //=========================================================================
-    // Address Decode
+    // Address Decode - New expanded memory map
+    // 0x0000-0x0FFF: DMA Engine
+    // 0x1000-0x1FFF: Local RAM
+    // 0x2000-0x3FFF: PCIe Sniffer (8KB, 128 entries)
+    // 0x4000-0x5FFF: AXI Slave Sniffer (8KB, 128 entries)
+    // 0x6000-0x7FFF: AXI Master Sniffer (8KB, 256 entries)
     //=========================================================================
-    wire wr_to_dma      = !brg_awaddr[13] && !brg_awaddr[12];         // 0x0xxx
-    wire wr_to_ram      = !brg_awaddr[13] &&  brg_awaddr[12];         // 0x1xxx
-    wire wr_to_pcie_snf =  brg_awaddr[13] && !brg_awaddr[12];         // 0x2xxx
-    wire wr_to_axi_slv  =  brg_awaddr[13] &&  brg_awaddr[12] && !brg_awaddr[11]; // 0x3000-0x37FF
-    wire wr_to_axi_mst  =  brg_awaddr[13] &&  brg_awaddr[12] &&  brg_awaddr[11]; // 0x3800-0x3FFF
+    wire wr_to_dma      = brg_awaddr[14:12] == 3'b000;                 // 0x0xxx
+    wire wr_to_ram      = brg_awaddr[14:12] == 3'b001;                 // 0x1xxx
+    wire wr_to_pcie_snf = brg_awaddr[14:13] == 2'b01;                  // 0x2xxx-0x3xxx
+    wire wr_to_axi_slv  = brg_awaddr[14:13] == 2'b10;                  // 0x4xxx-0x5xxx
+    wire wr_to_axi_mst  = brg_awaddr[14:13] == 2'b11;                  // 0x6xxx-0x7xxx
 
-    wire rd_to_dma      = !brg_araddr[13] && !brg_araddr[12];         // 0x0xxx
-    wire rd_to_ram      = !brg_araddr[13] &&  brg_araddr[12];         // 0x1xxx
-    wire rd_to_pcie_snf =  brg_araddr[13] && !brg_araddr[12];         // 0x2xxx
-    wire rd_to_axi_slv  =  brg_araddr[13] &&  brg_araddr[12] && !brg_araddr[11]; // 0x3000-0x37FF
-    wire rd_to_axi_mst  =  brg_araddr[13] &&  brg_araddr[12] &&  brg_araddr[11]; // 0x3800-0x3FFF
+    wire rd_to_dma      = brg_araddr[14:12] == 3'b000;                 // 0x0xxx
+    wire rd_to_ram      = brg_araddr[14:12] == 3'b001;                 // 0x1xxx
+    wire rd_to_pcie_snf = brg_araddr[14:13] == 2'b01;                  // 0x2xxx-0x3xxx
+    wire rd_to_axi_slv  = brg_araddr[14:13] == 2'b10;                  // 0x4xxx-0x5xxx
+    wire rd_to_axi_mst  = brg_araddr[14:13] == 2'b11;                  // 0x6xxx-0x7xxx
 
     //=========================================================================
-    // PCIe Sniffer - 0x2000-0x2FFF
+    // PCIe Sniffer - 0x2000-0x3FFF (128 entries)
     //=========================================================================
     logic        pcie_snf_arready, pcie_snf_rvalid;
     logic [63:0] pcie_snf_rdata;
@@ -209,7 +214,7 @@ module top
     wire axi_mst_clear = wr_to_axi_mst && brg_awvalid && brg_wvalid && brg_wdata[2];
     assign clear_timestamp = pcie_clear || axi_slv_clear || axi_mst_clear;
 
-    pcie_sniffer #(.DEPTH(32)) u_pcie_sniffer (
+    pcie_sniffer #(.DEPTH(128)) u_pcie_sniffer (
         .clk, .rst_n,
         .global_timestamp,
         // RX/TX paths
@@ -218,13 +223,13 @@ module top
         .tx_st_hdr, .tx_st_data, .tx_st_sop, .tx_st_eop,
         .tx_st_hvalid, .tx_st_dvalid, .tx_st_ready,
         // AXI interface
-        .axi_araddr(brg_araddr[11:0]),
+        .axi_araddr(brg_araddr[12:0]),
         .axi_arvalid(brg_arvalid && rd_to_pcie_snf),
         .axi_arready(pcie_snf_arready),
         .axi_rdata(pcie_snf_rdata),
         .axi_rvalid(pcie_snf_rvalid),
         .axi_rready(brg_rready),
-        .axi_awaddr(brg_awaddr[11:0]),
+        .axi_awaddr(brg_awaddr[12:0]),
         .axi_wdata(brg_wdata),
         .axi_awvalid(brg_awvalid && wr_to_pcie_snf),
         .axi_wvalid(brg_wvalid && wr_to_pcie_snf),
@@ -237,11 +242,13 @@ module top
     //=========================================================================
     // AXI Slave Sniffer - 0x3000-0x37FF (BAR access trace)
     //=========================================================================
+    // AXI Slave Sniffer - 0x4000-0x5FFF (BAR access trace)
+    //=========================================================================
     logic        axi_slv_arready, axi_slv_rvalid;
     logic [63:0] axi_slv_rdata;
     logic        axi_slv_awready, axi_slv_wready, axi_slv_bvalid;
 
-    axi_sniffer #(.DEPTH(64)) u_axi_slave_sniffer (
+    axi_sniffer #(.DEPTH(128)) u_axi_slave_sniffer (
         .clk, .rst_n,
         .global_timestamp,
         // Snoop bridge AXI bus (AXI-Lite, no burst - tie off)
@@ -267,13 +274,13 @@ module top
         .axi_rvalid(brg_rvalid_mux),
         .axi_rready(brg_rready),
         // Control interface
-        .s_araddr(brg_araddr[10:0]),
+        .s_araddr(brg_araddr[12:0]),
         .s_arvalid(brg_arvalid && rd_to_axi_slv),
         .s_arready(axi_slv_arready),
         .s_rdata(axi_slv_rdata),
         .s_rvalid(axi_slv_rvalid),
         .s_rready(brg_rready),
-        .s_awaddr(brg_awaddr[10:0]),
+        .s_awaddr(brg_awaddr[12:0]),
         .s_wdata(brg_wdata),
         .s_awvalid(brg_awvalid && wr_to_axi_slv),
         .s_wvalid(brg_wvalid && wr_to_axi_slv),
@@ -284,13 +291,13 @@ module top
     );
 
     //=========================================================================
-    // AXI Master Sniffer - 0x3800-0x3FFF (DMA to host trace)
+    // AXI Master Sniffer - 0x6000-0x7FFF (DMA to host trace)
     //=========================================================================
     logic        axi_mst_arready, axi_mst_rvalid;
     logic [63:0] axi_mst_rdata;
     logic        axi_mst_awready, axi_mst_wready, axi_mst_bvalid;
 
-    axi_sniffer #(.DEPTH(64)) u_axi_master_sniffer (
+    axi_sniffer #(.DEPTH(256)) u_axi_master_sniffer (
         .clk, .rst_n,
         .global_timestamp,
         // Snoop DMA -> host AXI bus (AXI4 with burst)
@@ -316,13 +323,13 @@ module top
         .axi_rvalid(dma_host_rvalid),
         .axi_rready(dma_host_rready),
         // Control interface
-        .s_araddr(brg_araddr[10:0]),
+        .s_araddr(brg_araddr[12:0]),
         .s_arvalid(brg_arvalid && rd_to_axi_mst),
         .s_arready(axi_mst_arready),
         .s_rdata(axi_mst_rdata),
         .s_rvalid(axi_mst_rvalid),
         .s_rready(brg_rready),
-        .s_awaddr(brg_awaddr[10:0]),
+        .s_awaddr(brg_awaddr[12:0]),
         .s_wdata(brg_wdata),
         .s_awvalid(brg_awvalid && wr_to_axi_mst),
         .s_wvalid(brg_wvalid && wr_to_axi_mst),

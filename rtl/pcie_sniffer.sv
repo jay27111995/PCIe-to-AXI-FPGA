@@ -56,14 +56,14 @@ module pcie_sniffer #(
     input  logic         tx_st_ready,
 
     // AXI-lite style interface (directly from bridge)
-    input  logic [11:0]  axi_araddr,
+    input  logic [12:0]  axi_araddr,
     input  logic         axi_arvalid,
     output logic         axi_arready,
     output logic [63:0]  axi_rdata,
     output logic         axi_rvalid,
     input  logic         axi_rready,
 
-    input  logic [11:0]  axi_awaddr,
+    input  logic [12:0]  axi_awaddr,
     input  logic [63:0]  axi_wdata,
     input  logic         axi_awvalid,
     input  logic         axi_wvalid,
@@ -76,10 +76,12 @@ module pcie_sniffer #(
     //=========================================================================
     // State registers
     //=========================================================================
+    localparam PTR_W = $clog2(DEPTH);  // Pointer width based on depth
+
     logic running;
     logic full;
-    logic [7:0] write_ptr;
-    logic [8:0] entry_count;
+    logic [PTR_W-1:0] write_ptr;
+    logic [PTR_W:0] entry_count;
     logic [31:0] rx_count;
     logic [31:0] tx_count;
 
@@ -148,33 +150,33 @@ module pcie_sniffer #(
 
             // Trace capture
             if (capture_rx) begin
-                trace_ram[{write_ptr[4:0], 3'd0}] <= rx_qw0;
-                trace_ram[{write_ptr[4:0], 3'd1}] <= rx_qw1;
-                trace_ram[{write_ptr[4:0], 3'd2}] <= rx_qw2;
-                trace_ram[{write_ptr[4:0], 3'd3}] <= rx_qw3;
-                trace_ram[{write_ptr[4:0], 3'd4}] <= rx_qw4;
-                trace_ram[{write_ptr[4:0], 3'd5}] <= rx_qw5;
-                trace_ram[{write_ptr[4:0], 3'd6}] <= rx_qw6;
-                trace_ram[{write_ptr[4:0], 3'd7}] <= rx_qw7;
+                trace_ram[{write_ptr, 3'd0}] <= rx_qw0;
+                trace_ram[{write_ptr, 3'd1}] <= rx_qw1;
+                trace_ram[{write_ptr, 3'd2}] <= rx_qw2;
+                trace_ram[{write_ptr, 3'd3}] <= rx_qw3;
+                trace_ram[{write_ptr, 3'd4}] <= rx_qw4;
+                trace_ram[{write_ptr, 3'd5}] <= rx_qw5;
+                trace_ram[{write_ptr, 3'd6}] <= rx_qw6;
+                trace_ram[{write_ptr, 3'd7}] <= rx_qw7;
                 write_ptr <= write_ptr + 1;
                 if (entry_count < DEPTH) entry_count <= entry_count + 1;
-                if (write_ptr == DEPTH - 1) full <= 1;
+                if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
             end else if (capture_tx) begin
-                trace_ram[{write_ptr[4:0], 3'd0}] <= tx_qw0;
-                trace_ram[{write_ptr[4:0], 3'd1}] <= tx_qw1;
-                trace_ram[{write_ptr[4:0], 3'd2}] <= tx_qw2;
-                trace_ram[{write_ptr[4:0], 3'd3}] <= tx_qw3;
-                trace_ram[{write_ptr[4:0], 3'd4}] <= tx_qw4;
-                trace_ram[{write_ptr[4:0], 3'd5}] <= tx_qw5;
-                trace_ram[{write_ptr[4:0], 3'd6}] <= tx_qw6;
-                trace_ram[{write_ptr[4:0], 3'd7}] <= tx_qw7;
+                trace_ram[{write_ptr, 3'd0}] <= tx_qw0;
+                trace_ram[{write_ptr, 3'd1}] <= tx_qw1;
+                trace_ram[{write_ptr, 3'd2}] <= tx_qw2;
+                trace_ram[{write_ptr, 3'd3}] <= tx_qw3;
+                trace_ram[{write_ptr, 3'd4}] <= tx_qw4;
+                trace_ram[{write_ptr, 3'd5}] <= tx_qw5;
+                trace_ram[{write_ptr, 3'd6}] <= tx_qw6;
+                trace_ram[{write_ptr, 3'd7}] <= tx_qw7;
                 write_ptr <= write_ptr + 1;
                 if (entry_count < DEPTH) entry_count <= entry_count + 1;
-                if (write_ptr == DEPTH - 1) full <= 1;
+                if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
             end
 
             // Control writes
-            if (axi_awvalid && axi_wvalid && axi_awaddr[11:3] == 0) begin
+            if (axi_awvalid && axi_wvalid && axi_awaddr[12:3] == 0) begin
                 if (axi_wdata[0]) running <= 1;  // start
                 if (axi_wdata[1]) running <= 0;  // stop
                 if (axi_wdata[2]) begin          // clear
@@ -211,7 +213,7 @@ module pcie_sniffer #(
     //=========================================================================
     logic [63:0] rdata_next;
     logic rd_pending;
-    logic [11:0] rd_addr;
+    logic [12:0] rd_addr;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -238,18 +240,18 @@ module pcie_sniffer #(
     always_comb begin
         rdata_next = 64'hDEAD_0001;  // Default for debug
 
-        if (rd_addr < 12'h040) begin
+        if (rd_addr < 13'h040) begin
             // Status registers 0x000-0x03F
             case (rd_addr[5:3])
                 3'd0: rdata_next = {62'b0, full, running};          // 0x000
-                3'd1: rdata_next = {56'b0, write_ptr};              // 0x008
-                3'd2: rdata_next = {55'b0, entry_count};            // 0x010
+                3'd1: rdata_next = {{(56-PTR_W){1'b0}}, write_ptr}; // 0x008
+                3'd2: rdata_next = {{(55-PTR_W){1'b0}}, entry_count}; // 0x010
                 3'd3: rdata_next = {32'b0, rx_count};               // 0x018
                 3'd4: rdata_next = {32'b0, tx_count};               // 0x020
                 3'd5: rdata_next = {32'b0, global_timestamp};       // 0x028
                 default: rdata_next = 64'b0;
             endcase
-        end else if (rd_addr < 12'h080) begin
+        end else if (rd_addr < 13'h080) begin
             // Last RX TLP 0x040-0x07F
             case (rd_addr[5:3])
                 3'd0: rdata_next = last_rx_hdr[63:0];               // 0x040
@@ -260,7 +262,7 @@ module pcie_sniffer #(
                 3'd5: rdata_next = last_rx_data[255:192];           // 0x068
                 default: rdata_next = 64'b0;
             endcase
-        end else if (rd_addr < 12'h0C0) begin
+        end else if (rd_addr < 13'h0C0) begin
             // Last TX TLP 0x080-0x0BF
             case (rd_addr[5:3])
                 3'd0: rdata_next = last_tx_hdr[63:0];               // 0x080
@@ -271,10 +273,11 @@ module pcie_sniffer #(
                 3'd5: rdata_next = last_tx_data[255:192];           // 0x0A8
                 default: rdata_next = 64'b0;
             endcase
-        end else if (rd_addr >= 12'h100) begin
+        end else if (rd_addr >= 13'h100) begin
             // Trace RAM 0x100+
             // Entry N at 0x100 + N*0x40 (64 bytes each), QW M at offset M*8
-            rdata_next = trace_ram[{(rd_addr[10:6] - 5'd4), rd_addr[5:3]}];
+            // Calculate: entry_idx = (addr - 0x100) >> 6, qw_idx = (addr >> 3) & 7
+            rdata_next = trace_ram[{PTR_W'((rd_addr - 13'h100) >> 6), rd_addr[5:3]}];
         end
     end
 
