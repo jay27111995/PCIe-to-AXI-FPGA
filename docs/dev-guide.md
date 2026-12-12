@@ -1,0 +1,208 @@
+# Development Guide
+
+This guide covers the development and testing workflow for the PCIe-to-AXI FPGA bridge project.
+
+## Development Flow
+
+When making changes to the RTL, **always follow this sequence**:
+
+```
+1. Modify RTL code
+2. Update unit testbench (if applicable)
+3. Run unit tests
+4. Update integration testbench (if needed)
+5. Run integration tests
+6. Run all regression tests
+7. Commit and push
+```
+
+## Test Hierarchy
+
+### Level 1: Unit Tests (Module-Specific)
+
+Test individual modules in isolation with dedicated testbenches.
+
+| Test | Command | Description |
+|------|---------|-------------|
+| AXI RAM | `./run_burst_test.sh` | Tests axi_ram.sv burst operations |
+| DMA Engine | `./run_dma_burst_test.sh` | Tests DMA H2C/C2H with various burst lengths |
+
+**When to update:**
+- When changing module interface (ports, signals)
+- When adding new functionality to the module
+- When fixing module-specific bugs
+
+### Level 2: Integration Tests (Full System)
+
+Test the complete system with PCIe TLP simulation.
+
+| Test | Command | Description |
+|------|---------|-------------|
+| Integration | `./run.sh` | 13 end-to-end tests via tb_rtile.cpp |
+
+**Tests included:**
+1. RAM write/read
+2. RAM multiple addresses
+3. Debug register read (sniffer)
+4. DMA C2H (RAM → Host)
+5. DMA H2C (Host → RAM)
+6. Multi-DW BAR read (4 DW)
+7. Multi-CplD BAR read (64 bytes)
+8. Large multi-CplD BAR read (256 bytes)
+9. Odd-length BAR read (10 DW)
+10. DMA with MSI-X interrupt
+11. PCIe Sniffer control
+12. AXI Slave Sniffer
+13. AXI Master Sniffer (with burst fields)
+
+**When to update:**
+- When changing signal encoding or trace formats
+- When adding new features visible to host
+- When changing memory map or register layout
+
+### Level 3: Regression + Benchmarks
+
+Full regression suite with performance measurements.
+
+| Test | Command | Description |
+|------|---------|-------------|
+| Regression | `./run_tests.sh` | Builds and runs all tests + benchmarks |
+
+## Test Commands Summary
+
+```bash
+cd tb/
+
+# Unit tests
+./run_burst_test.sh       # AXI RAM burst tests
+./run_dma_burst_test.sh   # DMA engine burst tests
+
+# Integration tests  
+./run.sh                  # Full system tests (13 tests)
+
+# Full regression
+./run_tests.sh            # Everything + benchmarks
+```
+
+## Example: Modifying a Module
+
+### Example: Adding a new signal to axi_sniffer.sv
+
+1. **Modify RTL:**
+   ```bash
+   vim rtl/axi_sniffer.sv
+   # Add new input ports, capture logic, trace fields
+   ```
+
+2. **Update top.sv connections:**
+   ```bash
+   vim rtl/top.sv
+   # Connect new signals to sniffer instances
+   ```
+
+3. **Update unit testbench (if exists):**
+   ```bash
+   vim tb/tb_axi_sniffer.cpp  # If it exists
+   ```
+
+4. **Run unit tests:**
+   ```bash
+   cd tb && ./run_burst_test.sh
+   ```
+
+5. **Update integration testbench:**
+   ```bash
+   vim tb/tb_rtile.cpp
+   # Update Test 12/13 to verify new trace fields
+   ```
+
+6. **Run integration tests:**
+   ```bash
+   ./run.sh
+   ```
+
+7. **Run full regression:**
+   ```bash
+   ./run_tests.sh
+   ```
+
+8. **Commit:**
+   ```bash
+   git add -A && git commit -m "Description of changes" && git push
+   ```
+
+## Testbench Files
+
+| File | Tests | Description |
+|------|-------|-------------|
+| `tb_rtile.cpp` | Integration | Full PCIe-AXI system with TLP simulation |
+| `tb_dma_burst.cpp` | DMA | DMA engine with simulated host/local memory |
+| `tb_dma_top.sv` | DMA | Test harness connecting DMA to RAM and host model |
+| `tb_axi_ram_burst.cpp` | RAM | AXI RAM burst operations |
+
+## Trace Entry Format (AXI Sniffer)
+
+When debugging or adding features to the sniffer, understand the trace format:
+
+```
+QW0 [63:0]:    {24'b0, len[7:0], addr[31:0]}
+QW1 [127:64]:  data[63:0]
+QW2 [191:128]: {beat_num[15:0], timestamp[31:0], 16'b0}
+QW3 [255:192]: {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
+```
+
+| Field | Location | Description |
+|-------|----------|-------------|
+| addr | QW0[31:0] | Transaction address |
+| len | QW0[39:32] | Burst length - 1 (awlen/arlen) |
+| data | QW1 | Write/read data |
+| timestamp | QW2[47:16] | Global timestamp (cycles) |
+| beat_num | QW2[63:48] | Beat number within burst |
+| strb/resp | QW3[7:0] | Write strobe or response |
+| phase | QW3[9:8] | 0=addr, 1=data, 2=resp |
+| channel | QW3[10] | 0=Write, 1=Read |
+| last | QW3[11] | wlast/rlast flag |
+
+## Common Issues
+
+### "Undefined reference" in Verilator build
+- Check that all RTL files are listed in the build script
+- Ensure module names match between files and instantiations
+
+### DMA test timeout
+- Check that AW+W are asserted together (bridge requirement)
+- Verify rlast/wlast handling in state machine
+- Increase timeout in testbench if needed
+
+### Sniffer not capturing
+- Verify sniffer is started (`write 0x1 to control reg`)
+- Check that signals are properly connected in top.sv
+- Ensure capture_ok condition (running && !full)
+
+## Hardware Testing
+
+After simulation passes, test on FPGA hardware:
+
+```bash
+# Build host tools
+cd host && ./build.sh
+
+# Run self-test
+sudo ./dump_debug 0000:b1:00.0 test
+
+# Measure latencies  
+sudo ./dump_debug 0000:b1:00.0 latency
+
+# Test DMA transfers
+sudo ./dma_test 0000:b1:00.0 h2c 64
+sudo ./dma_test 0000:b1:00.0 c2h 64
+```
+
+## CI/Automation (Future)
+
+For automated testing, run:
+```bash
+cd tb && ./run.sh && ./run_dma_burst_test.sh && ./run_tests.sh
+```
+
+Expected output: All tests pass with 0 failures.
