@@ -322,7 +322,7 @@ module tb_dma_burst_top
     // Initialize host memory with pattern
     initial begin
         for (int i = 0; i < 512; i++) begin
-            host_mem[i] = 64'hHOST_0000_0000_0000 | (i << 3);
+            host_mem[i] = 64'hABCD_0000_0000_0000 | (i << 3);
         end
     end
 

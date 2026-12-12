@@ -417,13 +417,10 @@ module dma_h2c_burst (
                 CALC_BURST: begin
                     // Calculate burst length: min(burst_len, bytes_left/8)
                     // bytes_left is in bytes, each beat is 8 bytes
-                    logic [31:0] beats_remaining;
-                    beats_remaining = (bytes_left + 7) >> 3;  // Ceiling division
-                    
-                    if (beats_remaining >= burst_len) begin
+                    if (((bytes_left + 7) >> 3) >= burst_len) begin
                         cur_burst_len <= burst_len;
                     end else begin
-                        cur_burst_len <= beats_remaining[7:0];
+                        cur_burst_len <= ((bytes_left + 7) >> 3);
                     end
                     
                     buf_wr_ptr <= 0;
@@ -499,16 +496,14 @@ module dma_h2c_burst (
                     if (m_local_bvalid && m_local_bready) begin
                         m_local_bready <= 0;
                         
-                        // Update pointers
-                        logic [31:0] bytes_transferred;
-                        bytes_transferred = {24'b0, cur_burst_len} << 3;  // * 8
-                        cur_host <= cur_host + bytes_transferred;
-                        cur_local <= cur_local + bytes_transferred;
+                        // Update pointers - bytes_transferred = cur_burst_len * 8
+                        cur_host <= cur_host + ({24'b0, cur_burst_len} << 3);
+                        cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
                         
-                        if (bytes_left <= bytes_transferred)
+                        if (bytes_left <= ({24'b0, cur_burst_len} << 3))
                             state <= DONE_STATE;
                         else begin
-                            bytes_left <= bytes_left - bytes_transferred;
+                            bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
                             state <= CALC_BURST;
                         end
                     end
@@ -636,13 +631,10 @@ module dma_c2h_burst (
                 end
 
                 CALC_BURST: begin
-                    logic [31:0] beats_remaining;
-                    beats_remaining = (bytes_left + 7) >> 3;
-                    
-                    if (beats_remaining >= burst_len)
+                    if (((bytes_left + 7) >> 3) >= burst_len)
                         cur_burst_len <= burst_len;
                     else
-                        cur_burst_len <= beats_remaining[7:0];
+                        cur_burst_len <= ((bytes_left + 7) >> 3);
                     
                     buf_wr_ptr <= 0;
                     buf_rd_ptr <= 0;
@@ -713,15 +705,14 @@ module dma_c2h_burst (
                     if (m_host_bvalid && m_host_bready) begin
                         m_host_bready <= 0;
                         
-                        logic [31:0] bytes_transferred;
-                        bytes_transferred = {24'b0, cur_burst_len} << 3;
-                        cur_host <= cur_host + bytes_transferred;
-                        cur_local <= cur_local + bytes_transferred;
+                        // Update pointers - bytes_transferred = cur_burst_len * 8
+                        cur_host <= cur_host + ({24'b0, cur_burst_len} << 3);
+                        cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
                         
-                        if (bytes_left <= bytes_transferred)
+                        if (bytes_left <= ({24'b0, cur_burst_len} << 3))
                             state <= DONE_STATE;
                         else begin
-                            bytes_left <= bytes_left - bytes_transferred;
+                            bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
                             state <= CALC_BURST;
                         end
                     end
