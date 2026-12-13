@@ -137,7 +137,7 @@ module dma_engine
       host_addr <= 0;
       local_addr <= 0;
       length_reg <= 0;
-      burst_len_reg <= DEFAULT_BURST_LEN;
+      burst_len_reg <= 8'(DEFAULT_BURST_LEN);
       s_axi_awready <= 1;
       s_axi_wready <= 1;
       s_axi_bvalid <= 0;
@@ -418,7 +418,7 @@ module dma_h2c (
           if (((bytes_left + 7) >> 3) >= burst_len) begin
             cur_burst_len <= burst_len;
           end else begin
-            cur_burst_len <= ((bytes_left + 7) >> 3);
+            cur_burst_len <= 8'((bytes_left + 7) >> 3);
           end
 
           buf_wr_ptr <= 0;
@@ -458,7 +458,7 @@ module dma_h2c (
                 state <= WR_ADDR;
               end else begin
                 // Need more data from host, issue another read
-                cur_host <= cur_host + ({24'b0, beats_buffered + 1} << 3);
+                cur_host <= cur_host + ({24'b0, 8'(beats_buffered + 1)} << 3);
                 state <= RD_ADDR;
               end
             end
@@ -639,7 +639,7 @@ module dma_c2h (
 
         CALC_BURST: begin
           if (((bytes_left + 7) >> 3) >= burst_len) cur_burst_len <= burst_len;
-          else cur_burst_len <= ((bytes_left + 7) >> 3);
+          else cur_burst_len <= 8'((bytes_left + 7) >> 3);
 
           buf_wr_ptr <= 0;
           buf_rd_ptr <= 0;
@@ -725,7 +725,7 @@ module dma_c2h (
           if (m_host_bvalid && m_host_bready) begin
             m_host_bready <= 0;
             // Update host address by bytes written (beats * 8)
-            cur_host <= cur_host + ({24'b0, m_host_awlen + 1} << 3);
+            cur_host <= cur_host + ({24'b0, 8'(m_host_awlen + 1)} << 3);
 
             // Check if more beats in buffer to write
             if (buf_rd_ptr < buf_wr_ptr) begin
