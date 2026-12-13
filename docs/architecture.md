@@ -52,9 +52,8 @@ flowchart LR
 
 ## Key Specs
 
-- **PCIe**: Gen5 x16 (64 GT/s, ~63 GB/s theoretical)
-- **Clock**: 500 MHz (2ns period)
-- **BAR Read Latency**: ~10ns (MRd → CplD)
+- **PCIe**: Gen5 x16 (64 GT/s)
+- **Clock**: 500 MHz
 - **AXI Data Width**: 64-bit
 
 ## Design Decisions
