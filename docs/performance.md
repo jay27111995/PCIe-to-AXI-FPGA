@@ -58,11 +58,11 @@ Wall clock from DMA start command to completion status, includes:
 
 ### DMA Transfer Time
 
-| Transfer | Size | Time | Method |
-|----------|------|------|--------|
-| H2C (Host → FPGA) | 64B | ~11 μs | Host wall clock |
-| C2H (FPGA → Host) | 256B | ~1.5 μs | Host wall clock |
-| Host memory read | - | ~3-4 μs | Sniffer (MRd TX → CplD RX) |
+| Transfer | Size | Time | Method | Description |
+|----------|------|------|--------|-------------|
+| H2C | 64B | ~11 μs | Host wall clock | Host memory → FPGA RAM (FPGA issues MRd to host, receives CplD) |
+| C2H | 256B | ~1.5 μs | Host wall clock | FPGA RAM → Host memory (FPGA issues MWr to host) |
+| Host memory fetch | - | ~3-4 μs | Sniffer | FPGA TX MRd → RX CplD (memory read latency) |
 
 ### Throughput
 
