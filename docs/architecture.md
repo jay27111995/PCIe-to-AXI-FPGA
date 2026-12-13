@@ -16,8 +16,11 @@ flowchart LR
         subgraph Peripherals
             DMA[DMA Engine]
             RAM[4KB RAM]
-            SNIFF[Sniffers]
         end
+        
+        S1([PCIe Sniffer])
+        S2([AXI Slave Sniffer])
+        S3([AXI Master Sniffer])
     end
 
     CPU <-->|BAR Access| RTILE
@@ -25,9 +28,17 @@ flowchart LR
     RTILE <--> BRIDGE
     BRIDGE <--> DMA
     BRIDGE <--> RAM
-    BRIDGE <--> SNIFF
     DMA <--> RAM
+    
+    RTILE -.-> S1
+    BRIDGE -.-> S2
+    DMA -.-> S3
 ```
+
+**Sniffer tap points:**
+- **PCIe Sniffer**: TLPs at R-Tile interface (host ↔ FPGA)
+- **AXI Slave Sniffer**: BAR access transactions (bridge → peripherals)
+- **AXI Master Sniffer**: DMA transactions (DMA engine → host memory)
 
 ## Memory Map (BAR0)
 
