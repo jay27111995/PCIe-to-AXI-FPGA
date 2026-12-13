@@ -222,6 +222,26 @@ module pcie_axi_bridge
   logic        host_mrd_rlast_r;
   assign m_axi_rlast = host_mrd_rlast_r;
 
+  // Registered handshake signals to break timing paths
+  // These add 1 cycle latency but help timing closure at 500 MHz
+  logic        ar_handshake_r;
+  logic [63:0] ar_addr_r;
+  logic [ 7:0] ar_len_r;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ar_handshake_r <= 0;
+      ar_addr_r <= 0;
+      ar_len_r <= 0;
+    end else begin
+      ar_handshake_r <= m_axi_arvalid && m_axi_arready;
+      if (m_axi_arvalid && m_axi_arready) begin
+        ar_addr_r <= m_axi_araddr;
+        ar_len_r  <= m_axi_arlen;
+      end
+    end
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       m_axi_arready <= 1;
@@ -238,16 +258,20 @@ module pcie_axi_bridge
       host_mrd_buf_rd_ptr <= 0;
       host_mrd_rlast_r <= 0;
     end else begin
-      // Accept new read request from AXI master
-      if (m_axi_arvalid && m_axi_arready && !host_mrd_pending && !host_mrd_inflight) begin
-        host_mrd_addr <= m_axi_araddr;
-        host_mrd_len <= m_axi_arlen;
+      // Accept new read request from AXI master (using registered handshake)
+      if (ar_handshake_r && !host_mrd_pending && !host_mrd_inflight) begin
+        host_mrd_addr <= ar_addr_r;
+        host_mrd_len <= ar_len_r;
         host_mrd_pending <= 1;
         host_mrd_tag <= host_mrd_tag + 1;
-        host_mrd_beats_left <= m_axi_arlen + 1;
+        host_mrd_beats_left <= ar_len_r + 1;
         host_mrd_beats_rcvd <= 0;
         host_mrd_buf_wr_ptr <= 0;
         host_mrd_buf_rd_ptr <= 0;
+      end
+
+      // Deassert arready on handshake (combinational path ok - just setting ready)
+      if (m_axi_arvalid && m_axi_arready && !host_mrd_pending && !host_mrd_inflight) begin
         m_axi_arready <= 0;
       end
 
@@ -319,6 +343,36 @@ module pcie_axi_bridge
   logic host_mwr_aw_rcvd;  // AW received
   logic host_mwr_pending;  // All beats received, ready to send TLP
 
+  // Registered handshake signals for AW+W (consistency with AR)
+  logic aw_handshake_r;
+  logic [63:0] aw_addr_r;
+  logic [7:0] aw_len_r;
+  logic w_handshake_r;
+  logic [63:0] w_data_r;
+  logic w_last_r;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      aw_handshake_r <= 0;
+      aw_addr_r <= 0;
+      aw_len_r <= 0;
+      w_handshake_r <= 0;
+      w_data_r <= 0;
+      w_last_r <= 0;
+    end else begin
+      aw_handshake_r <= m_axi_awvalid && m_axi_awready;
+      if (m_axi_awvalid && m_axi_awready) begin
+        aw_addr_r <= m_axi_awaddr;
+        aw_len_r  <= m_axi_awlen;
+      end
+      w_handshake_r <= m_axi_wvalid && m_axi_wready;
+      if (m_axi_wvalid && m_axi_wready) begin
+        w_data_r <= m_axi_wdata;
+        w_last_r <= m_axi_wlast;
+      end
+    end
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       m_axi_awready <= 1;
@@ -330,25 +384,35 @@ module pcie_axi_bridge
       host_mwr_len <= 0;
       host_mwr_buf_cnt <= 0;
     end else begin
-      // Accept AW (address phase)
-      if (m_axi_awvalid && m_axi_awready && !host_mwr_aw_rcvd && !host_mwr_pending) begin
-        host_mwr_addr <= m_axi_awaddr;
+      // Accept AW (address phase) - using registered handshake
+      if (aw_handshake_r && !host_mwr_aw_rcvd && !host_mwr_pending) begin
+        host_mwr_addr <= aw_addr_r;
         // Limit burst to 4 beats (fits in one TLP data)
-        host_mwr_len <= (m_axi_awlen > 3) ? 8'd3 : m_axi_awlen;
+        host_mwr_len <= (aw_len_r > 3) ? 8'd3 : aw_len_r;
         host_mwr_aw_rcvd <= 1;
         host_mwr_buf_cnt <= 0;
+      end
+
+      // Deassert awready on handshake
+      if (m_axi_awvalid && m_axi_awready && !host_mwr_aw_rcvd && !host_mwr_pending) begin
         m_axi_awready <= 0;
       end
 
-      // Accept W beats
-      if (m_axi_wvalid && m_axi_wready && host_mwr_aw_rcvd && !host_mwr_pending) begin
-        host_mwr_buf[host_mwr_buf_cnt[1:0]] <= m_axi_wdata;
+      // Accept W beats - using registered handshake
+      if (w_handshake_r && host_mwr_aw_rcvd && !host_mwr_pending) begin
+        host_mwr_buf[host_mwr_buf_cnt[1:0]] <= w_data_r;
         host_mwr_buf_cnt <= host_mwr_buf_cnt + 1;
 
         // Check if all beats received
-        if (m_axi_wlast || host_mwr_buf_cnt == host_mwr_len) begin
+        if (w_last_r || host_mwr_buf_cnt == host_mwr_len) begin
           host_mwr_pending <= 1;
           host_mwr_aw_rcvd <= 0;
+        end
+      end
+
+      // Deassert wready when last beat captured
+      if (m_axi_wvalid && m_axi_wready && host_mwr_aw_rcvd && !host_mwr_pending) begin
+        if (m_axi_wlast || host_mwr_buf_cnt == host_mwr_len) begin
           m_axi_wready <= 0;
         end
       end
