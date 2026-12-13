@@ -48,13 +48,13 @@ Wall clock from DMA start command to completion status, includes:
 
 ### Latency
 
-| Metric | Value | Method |
-|--------|-------|--------|
-| BAR MMIO read (host round-trip) | ~850-900 ns | Host wall clock |
-| BAR MMIO write (posted) | ~400-500 ns | Host wall clock |
-| FPGA MRd → CplD | 10 ns (5 cycles) | Sniffer timestamps |
-| AXI write W→B | ~2 ns (1 cycle) | Sniffer timestamps |
-| AXI read AR→R | ~4 ns (2 cycles) | Sniffer timestamps |
+| Metric | Value | Method | Description |
+|--------|-------|--------|-------------|
+| BAR MMIO read | ~850-900 ns | Host wall clock | Host issues MRd, waits for CplD |
+| BAR MMIO write | ~400-500 ns | Host wall clock | Host issues MWr (posted, no response) |
+| FPGA bridge latency | 10 ns (5 cycles) | Sniffer timestamps | RX MRd from host → TX CplD to host |
+| AXI write W→B | ~2 ns (1 cycle) | Sniffer timestamps | AXI write data → write response |
+| AXI read AR→R | ~4 ns (2 cycles) | Sniffer timestamps | AXI read request → read data |
 
 ### DMA Transfer Time
 
