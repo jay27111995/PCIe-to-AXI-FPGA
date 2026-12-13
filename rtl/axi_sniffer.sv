@@ -303,14 +303,16 @@ module axi_sniffer #(
     assign s_bvalid = wr_pending;
 
     //=========================================================================
-    // Read logic - 2-cycle pipelined read for block RAM
+    // Read logic - 3-cycle pipelined read for block RAM
     //
-    // Cycle 0: Accept AR, latch address, start RAM read
-    // Cycle 1: RAM data available, select between RAM and status regs
-    // Cycle 2: Drive s_rdata and s_rvalid
+    // Cycle 0: Accept AR, latch address
+    // Cycle 1: Calculate RAM address, start RAM read
+    // Cycle 2: RAM data available
+    // Cycle 3: Drive s_rdata and s_rvalid
     //=========================================================================
-    typedef enum logic [1:0] {
+    typedef enum logic [2:0] {
         RD_IDLE,
+        RD_CALC_ADDR,   // Calculate RAM address from registered input
         RD_RAM_WAIT,    // Waiting for block RAM read
         RD_VALID        // Data valid on s_rdata
     } rd_state_e;
@@ -320,9 +322,13 @@ module axi_sniffer #(
     logic rd_is_status;             // 1 = status reg, 0 = trace RAM
     logic [63:0] status_data_r;     // Registered status data
 
-    // Calculate RAM address from AXI address
+    // Calculate RAM address from registered AXI address (pipelined)
     // Entry N at 0x040 + N*0x20, QW M at offset M*8
-    wire [RAM_ADDR_W-1:0] calc_ram_addr = {PTR_W'((s_araddr - 13'h040) >> 5), s_araddr[4:3]};
+    logic [RAM_ADDR_W-1:0] calc_ram_addr_r;
+    
+    always_ff @(posedge clk) begin
+        calc_ram_addr_r <= {PTR_W'((rd_addr_r - 13'h040) >> 5), rd_addr_r[4:3]};
+    end
 
     // Status register read (combinational, available immediately)
     logic [63:0] status_data;
@@ -360,11 +366,17 @@ module axi_sniffer #(
                             // Status register - can respond next cycle
                             rd_state <= RD_VALID;
                         end else begin
-                            // Trace RAM - need to wait for block RAM read
-                            ram_rd_addr <= calc_ram_addr;
-                            rd_state <= RD_RAM_WAIT;
+                            // Trace RAM - need to calculate address first
+                            rd_state <= RD_CALC_ADDR;
                         end
                     end
+                end
+
+                RD_CALC_ADDR: begin
+                    // Address calculation completes this cycle in calc_ram_addr_r
+                    // Start RAM read
+                    ram_rd_addr <= calc_ram_addr_r;
+                    rd_state <= RD_RAM_WAIT;
                 end
 
                 RD_RAM_WAIT: begin
