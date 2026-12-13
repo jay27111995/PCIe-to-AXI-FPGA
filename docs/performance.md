@@ -42,19 +42,25 @@ Wall clock from DMA start command to completion status, includes:
 
 ## Hardware Measurements
 
-**Build:** 0x0D (commit 9e183aa)  
+### Design v1 (Build 0x0D, commit 9e183aa)
+
+**Design characteristics:**
+- Single-beat TLPs (8 bytes per TLP)
+- 1 outstanding transaction
+- 32/64 entry sniffers
+
 **Platform:** Agilex 7 FPGA @ 500 MHz  
 **Host:** Intel Xeon Gold 6336Y @ 2.40GHz, 4TB RAM, Ice Lake PCIe Root Port
 
 ### Latency
 
-| Metric | Value | Method | Description |
-|--------|-------|--------|-------------|
-| BAR MMIO read | ~850-900 ns | Host wall clock | Host issues MRd, waits for CplD |
-| BAR MMIO write | ~400-500 ns | Host wall clock | Host issues MWr (posted, no response) |
-| FPGA bridge latency | 10 ns (5 cycles) | Sniffer timestamps | RX MRd from host → TX CplD to host |
-| AXI write W→B | ~2 ns (1 cycle) | Sniffer timestamps | AXI write data → write response |
-| AXI read AR→R | ~4 ns (2 cycles) | Sniffer timestamps | AXI read request → read data |
+| Metric | Access Size | Value | Method | Description |
+|--------|-------------|-------|--------|-------------|
+| BAR MMIO read | 8 bytes | ~850-900 ns | Host wall clock | Host issues MRd (2 DW), waits for CplD |
+| BAR MMIO write | 8 bytes | ~400-500 ns | Host wall clock | Host issues MWr (2 DW), posted |
+| FPGA bridge latency | 8 bytes | 10 ns (5 cycles) | Sniffer timestamps | RX MRd from host → TX CplD to host |
+| AXI write W→B | 8 bytes | ~2 ns (1 cycle) | Sniffer timestamps | AXI write data → write response |
+| AXI read AR→R | 8 bytes | ~4 ns (2 cycles) | Sniffer timestamps | AXI read request → read data |
 
 ### DMA Transfer Time
 
@@ -62,7 +68,7 @@ Wall clock from DMA start command to completion status, includes:
 |----------|------|------|--------|-------------|
 | H2C | 64B | ~11 μs | Host wall clock | Host memory → FPGA RAM (FPGA issues MRd to host, receives CplD) |
 | C2H | 256B | ~1.5 μs | Host wall clock | FPGA RAM → Host memory (FPGA issues MWr to host) |
-| Host memory fetch | - | ~3-4 μs | Sniffer | FPGA TX MRd → RX CplD (memory read latency) |
+| Host memory fetch | 8B | ~3-4 μs | Sniffer | FPGA TX MRd → RX CplD (memory read latency) |
 
 ### Throughput
 
