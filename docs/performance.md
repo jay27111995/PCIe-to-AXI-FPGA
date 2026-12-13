@@ -43,7 +43,8 @@ Wall clock from DMA start command to completion status, includes:
 ## Hardware Measurements
 
 **Build:** 0x0D (commit 9e183aa)  
-**Platform:** Agilex 7 FPGA @ 500 MHz, host system TBD
+**Platform:** Agilex 7 FPGA @ 500 MHz  
+**Host:** Intel Xeon Gold 6336Y @ 2.40GHz, 4TB RAM, Ice Lake PCIe Root Port
 
 ### Latency
 
