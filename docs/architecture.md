@@ -1,6 +1,10 @@
 # Architecture
 
-## System Overview
+## Overview
+
+This design implements a PCIe-to-AXI bridge on an Intel Agilex 7 FPGA using the R-Tile hard IP for PCIe Gen5 x16. The host CPU can access FPGA peripherals via BAR0 memory-mapped I/O, and the FPGA can read/write host memory via DMA.
+
+The bridge converts PCIe TLPs to AXI4 transactions and routes them to the appropriate peripheral based on address. Three debug sniffers capture transactions at different points in the datapath for trace analysis.
 
 ```mermaid
 flowchart LR
@@ -52,14 +56,23 @@ flowchart LR
 
 ## Key Specs
 
-- **PCIe**: Gen5 x16 (64 GT/s)
-- **Clock**: 500 MHz
-- **AXI Data Width**: 64-bit
+| Parameter | Value |
+|-----------|-------|
+| PCIe | Gen5 x16 (64 GT/s) |
+| FPGA Clock | 500 MHz |
+| AXI Data Width | 64-bit |
+| AXI Burst Support | Up to 256 beats |
 
-## Design Decisions
+## Data Flow
 
-| Decision | Rationale |
-|----------|-----------|
-| Single-segment Avalon-ST | Simpler logic (R-Tile native is 4-segment) |
-| Shared global timestamp | Trace correlation across all sniffers |
-| Latched DMA done flag | Prevents race condition on status read |
+**BAR Access (Host → FPGA):**
+1. Host issues MMIO read/write to BAR0 address
+2. R-Tile receives TLP, passes to bridge
+3. Bridge converts to AXI transaction, routes by address
+4. Peripheral responds, bridge sends CplD (for reads)
+
+**DMA (FPGA ↔ Host Memory):**
+1. Host writes DMA descriptor (source, dest, length)
+2. Host writes start command
+3. DMA engine issues MRd/MWr to host memory via bridge
+4. DMA sets completion status when done
