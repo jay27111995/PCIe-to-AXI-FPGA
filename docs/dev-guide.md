@@ -2,20 +2,35 @@
 
 This guide covers the development and testing workflow for the PCIe-to-AXI FPGA bridge project.
 
+## Code Formatting (RTL)
+
+Format all RTL files with Verible before committing:
+
+```bash
+module load verible/0.0-3752-g8b64887e
+verible-verilog-format --inplace rtl/*.sv
+```
+
+Lint check (optional but recommended):
+```bash
+verible-verilog-lint rtl/*.sv
+```
+
 ## Development Flow
 
 When making changes to the RTL, **always follow this sequence**:
 
 ```
 1. Modify RTL code
-2. Update unit testbench (if applicable)
-3. Run unit tests
-4. Update integration testbench (if needed)
-5. Run integration tests
-6. Update host tools (if interface/format changed)
-7. Run co-simulation tests (host tools + sim_server)
-8. Run all regression tests
-9. Commit and push
+2. Format with Verible
+3. Update unit testbench (if applicable)
+4. Run unit tests
+5. Update integration testbench (if needed)
+6. Run integration tests
+7. Update host tools (if interface/format changed)
+8. Run co-simulation tests (host tools + sim_server)
+9. Run all regression tests
+10. Commit and push
 ```
 
 ## Test Hierarchy
