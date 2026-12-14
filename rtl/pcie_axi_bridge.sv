@@ -470,6 +470,13 @@ module pcie_axi_bridge
   logic      [ 63:0] bar_cpl_data;
   logic      [  1:0] bar_cpl_status;
 
+  // TX arbitration fairness: BAR requests normally win in TX_IDLE, which let
+  // back-to-back host BAR polling starve DMA TLPs forever. After a BAR request
+  // is served while DMA TX work is pending, the next TX_IDLE slot belongs to
+  // DMA (rx_st_ready is held low for that cycle).
+  logic              dma_turn;
+  wire               dma_tx_pending = host_mrd_pending || host_mwr_pending || msix_valid;
+
   // TX header/data registers
   logic      [127:0] tx_hdr_r;
   logic      [255:0] tx_data_r;  // Expanded for multi-DW CplD
@@ -504,6 +511,7 @@ module pcie_axi_bridge
       bar_req_fbe <= 0;
       bar_req_lbe <= 0;
       bar_first_cpl <= 0;
+      dma_turn <= 0;
     end else begin
       tx_cpl_hdr_dec <= 0;
       tx_cpl_data_dec <= 0;
@@ -518,8 +526,15 @@ module pcie_axi_bridge
           tx_st_sop <= 0;
           tx_st_eop <= 0;
 
-          // Priority: BAR requests > Host MRd > Host MWr > MSI-X
-          if (rx_is_mwr && rx_st_bar == 3'd0) begin
+          // Priority: BAR requests > Host MRd > Host MWr > MSI-X, except that
+          // DMA gets the slot right after a BAR request (see dma_turn).
+          if (dma_turn && dma_tx_pending) begin
+            dma_turn <= 0;
+            if (host_mrd_pending) tx_state <= TX_HOST_MRD;
+            else if (host_mwr_pending) tx_state <= TX_HOST_MWR;
+            else tx_state <= TX_MSIX;
+          end else if (rx_is_mwr && rx_st_bar == 3'd0) begin
+            dma_turn <= dma_tx_pending;
             s_axi_awaddr <= rx_addr[AXI_ADDR_W-1:0];
             s_axi_awvalid <= 1;
             s_axi_wdata <= rx_st_data[AXI_DATA_W-1:0];
@@ -527,6 +542,7 @@ module pcie_axi_bridge
             s_axi_wvalid <= 1;
             tx_state <= TX_BAR_WR_ADDR;
           end else if (rx_is_mrd && rx_st_bar == 3'd0) begin
+            dma_turn <= dma_tx_pending;
             bar_req_rid <= rx_rid;
             bar_req_tag <= rx_tag;
             bar_req_lower_addr <= rx_addr[6:0];
@@ -801,7 +817,7 @@ module pcie_axi_bridge
   assign tx_st_hdr   = tx_hdr_r;
   assign tx_st_data  = tx_data_r;
 
-  // Only accept new RX TLPs when in IDLE state
-  assign rx_st_ready = (tx_state == TX_IDLE);
+  // Only accept new RX TLPs when in IDLE state and it is not DMA's turn
+  assign rx_st_ready = (tx_state == TX_IDLE) && !(dma_turn && dma_tx_pending);
 
 endmodule

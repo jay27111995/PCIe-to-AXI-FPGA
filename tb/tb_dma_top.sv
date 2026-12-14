@@ -26,7 +26,11 @@ module tb_dma_top
     output logic [63:0] s_axi_rdata,
     output logic [1:0]  s_axi_rresp,
     output logic        s_axi_rvalid,
-    input  logic        s_axi_rready
+    input  logic        s_axi_rready,
+
+    // Debug: peek simulated host memory (QW index) for data checks
+    input  logic [8:0]  dbg_host_qw,
+    output logic [63:0] dbg_host_data
 );
 
     //=========================================================================
@@ -319,6 +323,8 @@ module tb_dma_top
         end
     end
     
+    assign dbg_host_data = host_mem[dbg_host_qw];
+
     // Initialize host memory with pattern
     initial begin
         for (int i = 0; i < 512; i++) begin

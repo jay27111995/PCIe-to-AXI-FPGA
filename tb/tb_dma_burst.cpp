@@ -99,9 +99,31 @@ bool test_h2c(uint32_t host_addr, uint32_t local_addr, uint32_t length, uint8_t 
         printf("\033[31mFAIL (timeout)\033[0m\n");
         return false;
     }
-    
-    // Verify by reading back from local RAM (would need RAM access)
-    printf("\033[32mPASS\033[0m\n");
+
+    // Verify: copy local RAM back to a scratch host area with C2H, then
+    // compare against the host source pattern (host_mem[i] = ABCD..|(i*8)).
+    const uint32_t scratch = 0x0E00;
+    dma_write_reg(0x10, scratch);
+    dma_write_reg(0x18, local_addr);
+    dma_write_reg(0x20, length);
+    dma_write_reg(0x28, burst_len);
+    dma_write_reg(0x00, 0x03); // start, dir=1 (C2H)
+    if (!wait_dma_done()) {
+      printf("\033[31mFAIL (verify C2H timeout)\033[0m\n");
+      return false;
+    }
+    for (uint32_t i = 0; i < length / 8; i++) {
+      dut->dbg_host_qw = (scratch / 8 + i) & 0x1FF;
+      dut->eval();
+      uint64_t exp =
+          0xABCD000000000000ULL | (uint64_t)((host_addr + i * 8) & 0xFFF);
+      if (dut->dbg_host_data != exp) {
+        printf("\033[31mFAIL (data QW %u: got 0x%016lx exp 0x%016lx)\033[0m\n",
+               i, (unsigned long)dut->dbg_host_data, (unsigned long)exp);
+        return false;
+      }
+    }
+    printf("\033[32mPASS\033[0m (data verified)\n");
     return true;
 }
 

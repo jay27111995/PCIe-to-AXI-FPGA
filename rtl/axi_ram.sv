@@ -69,9 +69,23 @@ module axi_ram
     WR_RESP
   } wr_state_e;
 
-  wr_state_e wr_state;
-  logic [ADDR_BITS-1:0] wr_addr;
-  logic [7:0] wr_beats_left;
+  wr_state_e                 wr_state;
+  logic      [ADDR_BITS-1:0] wr_addr;
+  logic      [          7:0] wr_beats_left;
+
+  //=========================================================================
+  // RAM write port: same cycle as the W handshake (no extra latency).
+  // Kept in its own un-reset always_ff so it maps cleanly onto the M20K.
+  //=========================================================================
+  wire                       wr_en = (wr_state == WR_DATA) && s_axi_wvalid && s_axi_wready;
+
+  always_ff @(posedge clk) begin
+    if (wr_en) begin
+      for (int i = 0; i < DATA_W / 8; i++) begin
+        if (s_axi_wstrb[i]) mem[wr_addr][i*8+:8] <= s_axi_wdata[i*8+:8];
+      end
+    end
+  end
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -101,10 +115,7 @@ module axi_ram
 
         WR_DATA: begin
           if (s_axi_wvalid && s_axi_wready) begin
-            // Write data to RAM with byte strobes
-            for (int i = 0; i < DATA_W / 8; i++) begin
-              if (s_axi_wstrb[i]) mem[wr_addr][i*8+:8] <= s_axi_wdata[i*8+:8];
-            end
+            // Data is written to mem by the RAM write port above
 
             // Increment address for next beat
             wr_addr <= wr_addr + 1;
@@ -133,25 +144,47 @@ module axi_ram
   end
 
   //=========================================================================
-  // Read Channel State Machine
+  // Read Channel
+  //
+  // Synchronous M20K read: the RAM read lives in its own un-reset always_ff
+  // (an async-reset output register or a second read address makes Quartus
+  // give up on block RAM and build 32K flip-flops + a 512:1 mux).
+  //
+  //   RD_IDLE : accept AR, register the word address
+  //   RD_FETCH: RAM reads mem[rd_addr] (address comes from a register)
+  //   RD_DATA : s_axi_rdata = ram_rd_data. On each accepted beat the RAM is
+  //             pointed at rd_addr+1 so beats stream at 1/cycle.
+  //   Latency: first beat 2 cycles after AR (was 1).
   //=========================================================================
   typedef enum logic [1:0] {
     RD_IDLE,
+    RD_FETCH,
     RD_DATA
   } rd_state_e;
 
   rd_state_e rd_state;
   logic [ADDR_BITS-1:0] rd_addr;
+  logic [ADDR_BITS-1:0] rd_addr_nx;  // rd_addr + 1, registered
   logic [7:0] rd_beats_left;
+
+  wire rd_accept = s_axi_rvalid && s_axi_rready;
+  wire [ADDR_BITS-1:0] ram_rd_addr = (rd_state == RD_DATA && rd_accept) ? rd_addr_nx : rd_addr;
+
+  logic [DATA_W-1:0] ram_rd_data;
+  always_ff @(posedge clk) begin
+    ram_rd_data <= mem[ram_rd_addr];
+  end
+
+  assign s_axi_rdata = ram_rd_data;
+  assign s_axi_rresp = AXI_OKAY;
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       rd_state <= RD_IDLE;
       rd_addr <= '0;
+      rd_addr_nx <= '0;
       rd_beats_left <= '0;
       s_axi_arready <= 1;
-      s_axi_rdata <= '0;
-      s_axi_rresp <= AXI_OKAY;
       s_axi_rlast <= 0;
       s_axi_rvalid <= 0;
     end else begin
@@ -164,28 +197,32 @@ module axi_ram
           if (s_axi_arvalid && s_axi_arready) begin
             // Latch burst parameters
             rd_addr <= s_axi_araddr[ADDR_BITS+BYTE_OFFSET-1:BYTE_OFFSET];
+            rd_addr_nx <= s_axi_araddr[ADDR_BITS+BYTE_OFFSET-1:BYTE_OFFSET] + 1'b1;
             rd_beats_left <= s_axi_arlen;
             s_axi_arready <= 0;
-            // Output first data beat
-            s_axi_rdata <= mem[s_axi_araddr[ADDR_BITS+BYTE_OFFSET-1:BYTE_OFFSET]];
-            s_axi_rvalid <= 1;
-            s_axi_rlast <= (s_axi_arlen == 0);
-            rd_state <= RD_DATA;
+            rd_state <= RD_FETCH;
           end
         end
 
+        RD_FETCH: begin
+          // ram_rd_data is loaded at the end of this cycle
+          s_axi_rvalid <= 1;
+          s_axi_rlast <= (rd_beats_left == 0);
+          rd_state <= RD_DATA;
+        end
+
         RD_DATA: begin
-          if (s_axi_rvalid && s_axi_rready) begin
+          if (rd_accept) begin
             if (s_axi_rlast) begin
               // Done with burst
               s_axi_rvalid <= 0;
               s_axi_rlast <= 0;
               rd_state <= RD_IDLE;
             end else begin
-              // Next beat
-              rd_addr <= rd_addr + 1;
+              // Next beat: RAM is already reading rd_addr_nx
+              rd_addr <= rd_addr_nx;
+              rd_addr_nx <= rd_addr_nx + 1'b1;
               rd_beats_left <= rd_beats_left - 1;
-              s_axi_rdata <= mem[rd_addr+1];
               s_axi_rlast <= (rd_beats_left == 1);
             end
           end

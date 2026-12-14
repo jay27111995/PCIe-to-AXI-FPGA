@@ -53,6 +53,7 @@ struct DmaCpl {
   uint64_t data[4];   // Up to 4 QWs (8 DW = 32 bytes)
 };
 std::vector<DmaCpl> dma_cpl_queue;
+bool rx_driven_by_tick = false; // tick() placed a DMA CplD on the RX bus
 
 void tick() {
   // Clock edges FIRST (match tb_rtile.cpp)
@@ -137,7 +138,9 @@ void tick() {
       printf("  [SIM] Sending CplD for tag 0x%02x len=%d DW (cycle %lu)\n",
              cpl.tag, cpl.length_dw, cycle);
     dma_cpl_queue.erase(dma_cpl_queue.begin());
+    rx_driven_by_tick = true;
   } else if (dut->rx_st_ready) {
+    rx_driven_by_tick = false;
     // Clear RX signals when ready and no pending completions (match tb_rtile
     // behavior)
     for (int i = 0; i < 4; i++)
@@ -208,9 +211,27 @@ void reset() {
 // TLP generation for BAR access
 //=============================================================================
 
-void send_mwr(uint32_t addr, uint64_t data) {
-  while (!dut->rx_st_ready)
+// The RX bus is shared with DMA completions that tick() drives. Wait until
+// tick() has left the bus idle, otherwise we would overwrite a queued CplD.
+static void wait_rx_idle() {
+  while (!dut->rx_st_ready || rx_driven_by_tick || !dma_cpl_queue.empty())
     tick();
+}
+
+// After the TLP has been clocked in, hand the bus back to tick(): it either
+// drives the next DMA CplD or idles it. Clearing here would drop a CplD that
+// tick() just placed on the bus.
+static void release_rx() {
+  if (!rx_driven_by_tick) {
+    dut->rx_st_sop = 0;
+    dut->rx_st_eop = 0;
+    dut->rx_st_hvalid = 0;
+    dut->rx_st_dvalid = 0;
+  }
+}
+
+void send_mwr(uint32_t addr, uint64_t data) {
+  wait_rx_idle();
 
   dut->rx_st_hdr[3] = (0b011 << 29) | (0b00000 << 24) | 2; // MWr32, 2 DW
   dut->rx_st_hdr[2] = (0x0100 << 16) | 0xFF;               // Requester ID, BE
@@ -232,11 +253,7 @@ void send_mwr(uint32_t addr, uint64_t data) {
   dut->rx_st_bar = 0;
 
   tick();
-
-  dut->rx_st_sop = 0;
-  dut->rx_st_eop = 0;
-  dut->rx_st_hvalid = 0;
-  dut->rx_st_dvalid = 0;
+  release_rx();
 
   if (verbose)
     printf("[SIM] MWr: addr=0x%04x data=0x%016lx (cycle %lu)\n", addr, data,
@@ -245,8 +262,7 @@ void send_mwr(uint32_t addr, uint64_t data) {
 
 bool send_mrd(uint32_t addr, uint8_t tag, uint64_t *result,
               int timeout = 1000) {
-  while (!dut->rx_st_ready)
-    tick();
+  wait_rx_idle();
 
   // Add to pending list
   pending_cpls.push_back({tag, true, 0, false});
@@ -263,10 +279,7 @@ bool send_mrd(uint32_t addr, uint8_t tag, uint64_t *result,
   dut->rx_st_bar = 0;
 
   tick();
-
-  dut->rx_st_sop = 0;
-  dut->rx_st_eop = 0;
-  dut->rx_st_hvalid = 0;
+  release_rx();
 
   if (verbose)
     printf("[SIM] MRd: addr=0x%04x tag=0x%02x (cycle %lu)\n", addr, tag, cycle);

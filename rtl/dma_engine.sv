@@ -152,7 +152,7 @@ module dma_engine
           8'h18: local_addr <= s_axi_wdata[31:0];
           8'h20: length_reg <= s_axi_wdata[31:0];
           8'h28:
-          burst_len_reg <= (s_axi_wdata[7:0] == 0) ? 8'd1 : 
+          burst_len_reg <= (s_axi_wdata[7:0] == 0) ? 8'd1 :
                                             (s_axi_wdata[7:0] > 16) ? 8'd16 : s_axi_wdata[7:0];
         endcase
         s_axi_awready <= 0;
@@ -368,6 +368,9 @@ module dma_h2c (
   logic [7:0] beats_to_read;
   logic [7:0] beats_to_write;
 
+  // Beats of the current burst not yet buffered
+  wire [7:0] rd_beats_remaining = cur_burst_len - {3'b0, beats_buffered};
+
   assign busy = (state != IDLE) && (state != DONE_STATE);
   assign done = (state == DONE_STATE);
 
@@ -429,11 +432,11 @@ module dma_h2c (
 
         RD_ADDR: begin
           m_host_araddr  <= cur_host;
-          // Bridge supports burst up to 16 beats, but limit to 4 for efficiency
-          // (4 beats = 32 bytes fits in one CplD)
-          m_host_arlen   <= (cur_burst_len > 4) ? 8'd3 : (cur_burst_len - 1);
+          // Split into host reads of at most 4 beats (32 bytes = one CplD).
+          // Request only the beats still missing from this burst.
+          m_host_arlen   <= (rd_beats_remaining > 4) ? 8'd3 : 8'(rd_beats_remaining - 1);
           m_host_arvalid <= 1;
-          beats_to_read  <= (cur_burst_len > 4) ? 8'd4 : cur_burst_len;
+          beats_to_read  <= (rd_beats_remaining > 4) ? 8'd4 : 8'(rd_beats_remaining);
 
           if (m_host_arvalid && m_host_arready) begin
             m_host_arvalid <= 0;
@@ -450,6 +453,11 @@ module dma_h2c (
             beats_buffered <= beats_buffered + 1;
             beats_to_read <= beats_to_read - 1;
 
+            // Each beat advances the host address by 8 bytes, so cur_host
+            // always points at the next unread host byte (also across
+            // sub-reads and bursts; WR_RESP must not advance it again).
+            cur_host <= cur_host + 64'd8;
+
             // Check for last beat (rlast) or beat count
             if (m_host_rlast || beats_to_read == 1) begin
               m_host_rready <= 0;
@@ -458,7 +466,6 @@ module dma_h2c (
                 state <= WR_ADDR;
               end else begin
                 // Need more data from host, issue another read
-                cur_host <= cur_host + ({24'b0, 8'(beats_buffered + 1)} << 3);
                 state <= RD_ADDR;
               end
             end
@@ -504,8 +511,7 @@ module dma_h2c (
           if (m_local_bvalid && m_local_bready) begin
             m_local_bready <= 0;
 
-            // Update pointers - bytes_transferred = cur_burst_len * 8
-            cur_host <= cur_host + ({24'b0, cur_burst_len} << 3);
+            // cur_host was already advanced per beat in RD_DATA
             cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
 
             if (bytes_left <= ({24'b0, cur_burst_len} << 3)) state <= DONE_STATE;
@@ -575,6 +581,9 @@ module dma_c2h (
   // Data buffer for burst (max 16 beats)
   logic [63:0] data_buf[16];
   logic [3:0] buf_wr_ptr, buf_rd_ptr;
+  // Beats held in data_buf. 5 bits: a 16-beat burst fills the buffer and
+  // the 4-bit pointers wrap to equal values, so wr_ptr - rd_ptr can't be used.
+  logic [4:0] buf_count;
 
   typedef enum logic [3:0] {
     IDLE,
@@ -615,6 +624,7 @@ module dma_c2h (
       beats_to_write <= 0;
       buf_wr_ptr <= 0;
       buf_rd_ptr <= 0;
+      buf_count <= 0;
       m_local_araddr <= 0;
       m_local_arlen <= 0;
       m_local_arvalid <= 0;
@@ -643,6 +653,7 @@ module dma_c2h (
 
           buf_wr_ptr <= 0;
           buf_rd_ptr <= 0;
+          buf_count <= 0;
           state <= RD_ADDR;
         end
 
@@ -663,6 +674,7 @@ module dma_c2h (
           if (m_local_rvalid && m_local_rready) begin
             data_buf[buf_wr_ptr] <= m_local_rdata;
             buf_wr_ptr <= buf_wr_ptr + 1;
+            buf_count <= buf_count + 1;
             beats_to_read <= beats_to_read - 1;
 
             if (m_local_rlast || beats_to_read == 1) begin
@@ -677,12 +689,12 @@ module dma_c2h (
           // Calculate how many beats to write in this burst
           m_host_awaddr <= cur_host;
           // Limit to 4 beats or remaining beats, whichever is smaller
-          if (buf_wr_ptr - buf_rd_ptr >= 4) begin
+          if (buf_count >= 4) begin
             m_host_awlen   <= 8'd3;  // 4 beats
             beats_to_write <= 8'd4;
           end else begin
-            m_host_awlen   <= buf_wr_ptr - buf_rd_ptr - 1;
-            beats_to_write <= buf_wr_ptr - buf_rd_ptr;
+            m_host_awlen   <= 8'(buf_count - 1);
+            beats_to_write <= 8'(buf_count);
           end
           m_host_awvalid <= 1;
           state <= WR_DATA_BURST;
@@ -706,6 +718,7 @@ module dma_c2h (
           // W beat accepted
           if (m_host_wvalid && m_host_wready) begin
             buf_rd_ptr <= buf_rd_ptr + 1;
+            buf_count <= buf_count - 1;
             beats_to_write <= beats_to_write - 1;
 
             if (m_host_wlast) begin
@@ -728,7 +741,7 @@ module dma_c2h (
             cur_host <= cur_host + ({24'b0, 8'(m_host_awlen + 1)} << 3);
 
             // Check if more beats in buffer to write
-            if (buf_rd_ptr < buf_wr_ptr) begin
+            if (buf_count != 0) begin
               // More data in buffer, issue another write burst
               state <= WR_ADDR;
             end else begin
