@@ -67,6 +67,7 @@ module top
   logic [ 1:0] brg_rresp_mux;
   logic        brg_rvalid_mux;
   logic        brg_rready;
+  logic        slv_rready;  // rready seen by the slaves (response stage empty)
 
   // DMA → Bridge AXI master (host memory access, AXI4 with burst)
   logic [63:0] dma_host_awaddr, dma_host_araddr;
@@ -132,6 +133,40 @@ module top
   logic        dma_irq_req;
 
   //=========================================================================
+  // Local reset trees
+  // The R-Tile reset tree is far away and fans out to everything (incl. M20K
+  // aclr pins), which failed recovery timing. Each block gets its own
+  // async-assert / sync-release reset flop chain placed next to its logic.
+  //=========================================================================
+  logic rst_n_core, rst_n_dma, rst_n_ram, rst_n_pcie_snf, rst_n_axi_snf;
+
+  rst_sync u_rst_core (
+      .clk,
+      .rst_n_in (rst_n),
+      .rst_n_out(rst_n_core)
+  );
+  rst_sync u_rst_dma (
+      .clk,
+      .rst_n_in (rst_n),
+      .rst_n_out(rst_n_dma)
+  );
+  rst_sync u_rst_ram (
+      .clk,
+      .rst_n_in (rst_n),
+      .rst_n_out(rst_n_ram)
+  );
+  rst_sync u_rst_pcie_snf (
+      .clk,
+      .rst_n_in (rst_n),
+      .rst_n_out(rst_n_pcie_snf)
+  );
+  rst_sync u_rst_axi_snf (
+      .clk,
+      .rst_n_in (rst_n),
+      .rst_n_out(rst_n_axi_snf)
+  );
+
+  //=========================================================================
   // PCIe-AXI Bridge
   //=========================================================================
   pcie_axi_bridge #(
@@ -139,7 +174,7 @@ module top
       .AXI_DATA_W(64)
   ) u_bridge (
       .clk,
-      .rst_n,
+      .rst_n(rst_n_core),
       // PCIe interface
       .rx_st_hdr,
       .rx_st_data,
@@ -230,8 +265,8 @@ module top
   logic [31:0] global_timestamp;
   logic        clear_timestamp;
 
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) global_timestamp <= 0;
+  always_ff @(posedge clk or negedge rst_n_core) begin
+    if (!rst_n_core) global_timestamp <= 0;
     else if (clear_timestamp) global_timestamp <= 0;
     else global_timestamp <= global_timestamp + 1;
   end
@@ -273,7 +308,7 @@ module top
       .DEPTH(128)
   ) u_pcie_sniffer (
       .clk,
-      .rst_n,
+      .rst_n(rst_n_pcie_snf),
       .global_timestamp,
       // RX/TX paths
       .rx_st_hdr,
@@ -292,20 +327,20 @@ module top
       .tx_st_dvalid,
       .tx_st_ready,
       // AXI interface
-      .axi_araddr (brg_araddr[12:0]),
+      .axi_araddr(brg_araddr[12:0]),
       .axi_arvalid(brg_arvalid && rd_to_pcie_snf),
       .axi_arready(pcie_snf_arready),
-      .axi_rdata  (pcie_snf_rdata),
-      .axi_rvalid (pcie_snf_rvalid),
-      .axi_rready (brg_rready),
-      .axi_awaddr (brg_awaddr[12:0]),
-      .axi_wdata  (brg_wdata),
+      .axi_rdata(pcie_snf_rdata),
+      .axi_rvalid(pcie_snf_rvalid),
+      .axi_rready(slv_rready),
+      .axi_awaddr(brg_awaddr[12:0]),
+      .axi_wdata(brg_wdata),
       .axi_awvalid(brg_awvalid && wr_to_pcie_snf),
-      .axi_wvalid (brg_wvalid && wr_to_pcie_snf),
+      .axi_wvalid(brg_wvalid && wr_to_pcie_snf),
       .axi_awready(pcie_snf_awready),
-      .axi_wready (pcie_snf_wready),
-      .axi_bvalid (pcie_snf_bvalid),
-      .axi_bready (brg_bready)
+      .axi_wready(pcie_snf_wready),
+      .axi_bvalid(pcie_snf_bvalid),
+      .axi_bready(brg_bready)
   );
 
   //=========================================================================
@@ -321,7 +356,7 @@ module top
       .DEPTH(128)
   ) u_axi_slave_sniffer (
       .clk,
-      .rst_n,
+      .rst_n      (rst_n_axi_snf),
       .global_timestamp,
       // Snoop bridge AXI bus (AXI-Lite, no burst - tie off)
       .axi_awaddr (brg_awaddr),
@@ -351,7 +386,7 @@ module top
       .s_arready  (axi_slv_arready),
       .s_rdata    (axi_slv_rdata),
       .s_rvalid   (axi_slv_rvalid),
-      .s_rready   (brg_rready),
+      .s_rready   (slv_rready),
       .s_awaddr   (brg_awaddr[12:0]),
       .s_wdata    (brg_wdata),
       .s_awvalid  (brg_awvalid && wr_to_axi_slv),
@@ -373,7 +408,7 @@ module top
       .DEPTH(256)
   ) u_axi_master_sniffer (
       .clk,
-      .rst_n,
+      .rst_n(rst_n_axi_snf),
       .global_timestamp,
       // Snoop DMA -> host AXI bus (AXI4 with burst)
       .axi_awaddr(dma_host_awaddr[31:0]),
@@ -403,7 +438,7 @@ module top
       .s_arready(axi_mst_arready),
       .s_rdata(axi_mst_rdata),
       .s_rvalid(axi_mst_rvalid),
-      .s_rready(brg_rready),
+      .s_rready(slv_rready),
       .s_awaddr(brg_awaddr[12:0]),
       .s_wdata(brg_wdata),
       .s_awvalid(brg_awvalid && wr_to_axi_mst),
@@ -425,7 +460,7 @@ module top
   assign dma_s_bready = brg_bready;
   assign dma_s_araddr = brg_araddr;
   assign dma_s_arvalid = brg_arvalid && rd_to_dma;
-  assign dma_s_rready = brg_rready;
+  assign dma_s_rready = slv_rready;
 
   //=========================================================================
   // RAM routes
@@ -438,7 +473,7 @@ module top
   assign ram_bar_bready = brg_bready;
   assign ram_bar_araddr = brg_araddr;
   assign ram_bar_arvalid = brg_arvalid && rd_to_ram;
-  assign ram_bar_rready = brg_rready;
+  assign ram_bar_rready = slv_rready;
 
   //=========================================================================
   // Response mux - simple priority: DMA > RAM > PCIe snf > AXI slv > AXI mst
@@ -464,22 +499,42 @@ module top
                          rd_to_axi_slv  ? axi_slv_arready :
                          rd_to_axi_mst  ? axi_mst_arready : 1'b1;
 
-  assign brg_rvalid_mux = dma_s_rvalid | ram_bar_rvalid | pcie_snf_rvalid | axi_slv_rvalid | axi_mst_rvalid;
+  // Read-data return path is registered: the slaves sit far from the bridge
+  // so a combinational mux -> bridge path does not close at 500 MHz.
+  // One-entry register stage; slaves are only ready while it is empty.
+  wire         rsp_any_valid = dma_s_rvalid | ram_bar_rvalid | pcie_snf_rvalid | axi_slv_rvalid | axi_mst_rvalid;
 
-  assign brg_rdata_mux  = dma_s_rvalid     ? dma_s_rdata :
-                            ram_bar_rvalid   ? ram_bar_rdata :
-                            pcie_snf_rvalid  ? pcie_snf_rdata :
-                            axi_slv_rvalid   ? axi_slv_rdata :
-                            axi_mst_rvalid   ? axi_mst_rdata : 64'hDEAD_BEEF;
+  wire  [63:0] rsp_rdata_comb = dma_s_rvalid     ? dma_s_rdata :
+                                ram_bar_rvalid   ? ram_bar_rdata :
+                                pcie_snf_rvalid  ? pcie_snf_rdata :
+                                axi_slv_rvalid   ? axi_slv_rdata :
+                                axi_mst_rvalid   ? axi_mst_rdata : 64'hDEAD_BEEF;
 
-  assign brg_rresp_mux = dma_s_rvalid ? dma_s_rresp : (ram_bar_rvalid ? ram_bar_rresp : 2'b00);
+  wire [1:0] rsp_rresp_comb = dma_s_rvalid ? dma_s_rresp : (ram_bar_rvalid ? ram_bar_rresp : 2'b00);
+
+  always_ff @(posedge clk or negedge rst_n_core) begin
+    if (!rst_n_core) begin
+      brg_rvalid_mux <= 1'b0;
+      brg_rdata_mux  <= 64'b0;
+      brg_rresp_mux  <= 2'b00;
+    end else if (!brg_rvalid_mux) begin
+      // Empty: capture a slave response (slaves see slv_rready = 1)
+      brg_rvalid_mux <= rsp_any_valid;
+      brg_rdata_mux  <= rsp_rdata_comb;
+      brg_rresp_mux  <= rsp_rresp_comb;
+    end else if (brg_rready) begin
+      brg_rvalid_mux <= 1'b0;
+    end
+  end
+
+  assign slv_rready = !brg_rvalid_mux;
 
   //=========================================================================
   // DMA Engine
   //=========================================================================
   dma_engine u_dma (
       .clk,
-      .rst_n,
+      .rst_n(rst_n_dma),
       // Control registers
       .s_axi_awaddr(dma_s_awaddr),
       .s_axi_awvalid(dma_s_awvalid),
@@ -559,8 +614,8 @@ module top
   //=========================================================================
   logic arb_busy, arb_owner;  // 0=BAR, 1=DMA
 
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
+  always_ff @(posedge clk or negedge rst_n_ram) begin
+    if (!rst_n_ram) begin
       arb_busy  <= 0;
       arb_owner <= 0;
     end else if (!arb_busy) begin
@@ -628,32 +683,32 @@ module top
       .DATA_W(64)
   ) u_ram (
       .clk,
-      .rst_n,
-      .s_axi_awaddr (ram_awaddr[11:0]),
-      .s_axi_awlen  (ram_awlen),
-      .s_axi_awsize (ram_awsize),
+      .rst_n(rst_n_ram),
+      .s_axi_awaddr(ram_awaddr[11:0]),
+      .s_axi_awlen(ram_awlen),
+      .s_axi_awsize(ram_awsize),
       .s_axi_awburst(ram_awburst),
       .s_axi_awvalid(ram_awvalid),
       .s_axi_awready(ram_awready),
-      .s_axi_wdata  (ram_wdata),
-      .s_axi_wstrb  (ram_wstrb),
-      .s_axi_wlast  (ram_wlast),
-      .s_axi_wvalid (ram_wvalid),
-      .s_axi_wready (ram_wready),
-      .s_axi_bresp  (ram_bresp),
-      .s_axi_bvalid (ram_bvalid),
-      .s_axi_bready (ram_bready),
-      .s_axi_araddr (ram_araddr[11:0]),
-      .s_axi_arlen  (ram_arlen),
-      .s_axi_arsize (ram_arsize),
+      .s_axi_wdata(ram_wdata),
+      .s_axi_wstrb(ram_wstrb),
+      .s_axi_wlast(ram_wlast),
+      .s_axi_wvalid(ram_wvalid),
+      .s_axi_wready(ram_wready),
+      .s_axi_bresp(ram_bresp),
+      .s_axi_bvalid(ram_bvalid),
+      .s_axi_bready(ram_bready),
+      .s_axi_araddr(ram_araddr[11:0]),
+      .s_axi_arlen(ram_arlen),
+      .s_axi_arsize(ram_arsize),
       .s_axi_arburst(ram_arburst),
       .s_axi_arvalid(ram_arvalid),
       .s_axi_arready(ram_arready),
-      .s_axi_rdata  (ram_rdata),
-      .s_axi_rlast  (ram_rlast),
-      .s_axi_rresp  (ram_rresp),
-      .s_axi_rvalid (ram_rvalid),
-      .s_axi_rready (ram_rready)
+      .s_axi_rdata(ram_rdata),
+      .s_axi_rlast(ram_rlast),
+      .s_axi_rresp(ram_rresp),
+      .s_axi_rvalid(ram_rvalid),
+      .s_axi_rready(ram_rready)
   );
 
   //=========================================================================
@@ -663,8 +718,8 @@ module top
   logic [31:0] msix_data_reg;
   logic        msix_pending;
 
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
+  always_ff @(posedge clk or negedge rst_n_core) begin
+    if (!rst_n_core) begin
       msix_valid_i  <= 0;
       msix_pending  <= 0;
       msix_addr_reg <= 64'hFEE00000;
@@ -684,4 +739,26 @@ module top
   assign msix_addr_i = msix_addr_reg;
   assign msix_data_i = msix_data_reg;
 
+endmodule
+
+
+//-----------------------------------------------------------------------------
+// rst_sync - async-assert, synchronous-release reset
+// dont_merge/preserve keep one chain per consumer so each stays local.
+//-----------------------------------------------------------------------------
+module rst_sync #(
+    parameter int STAGES = 3
+) (
+    input  logic clk,
+    input  logic rst_n_in,
+    output logic rst_n_out
+);
+  (* preserve, dont_merge *) logic [STAGES-1:0] sr;
+
+  always_ff @(posedge clk or negedge rst_n_in) begin
+    if (!rst_n_in) sr <= '0;
+    else sr <= {sr[STAGES-2:0], 1'b1};
+  end
+
+  assign rst_n_out = sr[STAGES-1];
 endmodule

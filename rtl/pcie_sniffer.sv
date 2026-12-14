@@ -92,60 +92,70 @@ module pcie_sniffer #(
   logic [255:0] last_tx_data;
 
   //=========================================================================
-  // Trace RAM: 32 entries x 8 QWs = 256 x 64-bit words
+  // Trace RAM: DEPTH entries x 512 bits, one wide write per cycle so it
+  // infers M20K block RAM (the old 64-bit multi-write form became ~64K FFs)
   //=========================================================================
-  logic [63:0] trace_ram[0:DEPTH*8-1];
+  (* ramstyle = "M20K" *)
+  logic [511:0] trace_ram[0:DEPTH-1];
+
+  logic ram_wr_en;
+  logic [PTR_W-1:0] ram_wr_addr;
+  logic [511:0] ram_wr_data;
+
+  always_ff @(posedge clk) begin
+    if (ram_wr_en) trace_ram[ram_wr_addr] <= ram_wr_data;
+  end
+
+  // Synchronous read port
+  logic [PTR_W-1:0] ram_rd_addr;
+  logic [    511:0] ram_rd_data;
+
+  always_ff @(posedge clk) begin
+    ram_rd_data <= trace_ram[ram_rd_addr];
+  end
 
   //=========================================================================
-  // Capture logic
+  // Input stage: register the R-Tile signals unconditionally (no enable) so
+  // the high-fanout capture decode starts from local flops.
   //=========================================================================
-  wire capture_rx = running && !full && rx_st_hvalid;  // Capture any hvalid, not just sop
-  wire capture_tx = running && !full && tx_st_hvalid && !rx_st_hvalid;
+  logic [127:0] rx_hdr_q, tx_hdr_q;
+  logic [255:0] rx_data_q, tx_data_q;
+  logic [31:0] ts_q;
+  logic rx_hvalid_q, tx_hvalid_q;
+  logic [10:0] flags_q;  // {tx_ready,tx_dvalid,tx_hvalid,tx_eop,tx_sop,rx_ready,bar[2:0],rx_dvalid,rx_hvalid,rx_eop,rx_sop}
 
-  // Build trace entry QWs
-  wire [63:0] rx_qw0 = rx_st_hdr[63:0];
-  wire [63:0] rx_qw1 = rx_st_hdr[127:64];
-  wire [63:0] rx_qw2 = rx_st_data[63:0];
-  wire [63:0] rx_qw3 = rx_st_data[127:64];
-  wire [63:0] rx_qw4 = rx_st_data[191:128];
-  wire [63:0] rx_qw5 = rx_st_data[255:192];
-  wire [63:0] rx_qw6 = {31'b0, global_timestamp, 1'b0};  // dir=0 for RX
-  wire [63:0] rx_qw7 = {
-    51'b0,
-    tx_st_ready,
-    tx_st_dvalid,
-    tx_st_hvalid,
-    tx_st_eop,
-    tx_st_sop,
-    rx_st_ready,
-    rx_st_bar,
-    rx_st_dvalid,
-    rx_st_hvalid,
-    rx_st_eop,
-    rx_st_sop
-  };
+  always_ff @(posedge clk) begin
+    rx_hdr_q <= rx_st_hdr;
+    rx_data_q <= rx_st_data;
+    tx_hdr_q <= tx_st_hdr;
+    tx_data_q <= tx_st_data;
+    ts_q <= global_timestamp;
+    rx_hvalid_q <= rx_st_hvalid;
+    tx_hvalid_q <= tx_st_hvalid;
+    flags_q <= {
+      tx_st_ready,
+      tx_st_dvalid,
+      tx_st_hvalid,
+      tx_st_eop,
+      tx_st_sop,
+      rx_st_ready,
+      rx_st_bar,
+      rx_st_dvalid,
+      rx_st_hvalid,
+      rx_st_eop,
+      rx_st_sop
+    };
+  end
 
-  wire [63:0] tx_qw0 = tx_st_hdr[63:0];
-  wire [63:0] tx_qw1 = tx_st_hdr[127:64];
-  wire [63:0] tx_qw2 = tx_st_data[63:0];
-  wire [63:0] tx_qw3 = tx_st_data[127:64];
-  wire [63:0] tx_qw4 = tx_st_data[191:128];
-  wire [63:0] tx_qw5 = tx_st_data[255:192];
-  wire [63:0] tx_qw6 = {31'b0, global_timestamp, 1'b1};  // dir=1 for TX
-  wire [63:0] tx_qw7 = {
-    51'b0,
-    tx_st_ready,
-    tx_st_dvalid,
-    tx_st_hvalid,
-    tx_st_eop,
-    tx_st_sop,
-    rx_st_ready,
-    rx_st_bar,
-    rx_st_dvalid,
-    rx_st_hvalid,
-    rx_st_eop,
-    rx_st_sop
-  };
+  //=========================================================================
+  // Capture logic (operates on the registered inputs)
+  //=========================================================================
+  wire capture_rx = running && !full && rx_hvalid_q;  // Capture any hvalid, not just sop
+  wire capture_tx = running && !full && tx_hvalid_q && !rx_hvalid_q;
+
+  // Trace entry: {QW7..QW0}, dir=0 for RX, dir=1 for TX
+  wire [511:0] rx_entry = {{51'b0, flags_q}, {31'b0, ts_q, 1'b0}, rx_data_q, rx_hdr_q};
+  wire [511:0] tx_entry = {{51'b0, flags_q}, {31'b0, ts_q, 1'b1}, tx_data_q, tx_hdr_q};
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -159,42 +169,30 @@ module pcie_sniffer #(
       last_rx_data <= 0;
       last_tx_hdr <= 0;
       last_tx_data <= 0;
+      ram_wr_en <= 0;
+      ram_wr_addr <= 0;
+      ram_wr_data <= 0;
     end else begin
+      ram_wr_en <= 0;  // Default: no write
+
       // Always capture last TLPs (on any hvalid)
-      if (rx_st_hvalid) begin
-        last_rx_hdr <= rx_st_hdr;
-        last_rx_data <= rx_st_data;
+      if (rx_hvalid_q) begin
+        last_rx_hdr <= rx_hdr_q;
+        last_rx_data <= rx_data_q;
         rx_count <= rx_count + 1;
       end
-      if (tx_st_hvalid) begin
-        last_tx_hdr <= tx_st_hdr;
-        last_tx_data <= tx_st_data;
+      if (tx_hvalid_q) begin
+        last_tx_hdr <= tx_hdr_q;
+        last_tx_data <= tx_data_q;
         tx_count <= tx_count + 1;
       end
 
-      // Trace capture
-      if (capture_rx) begin
-        trace_ram[{write_ptr, 3'd0}] <= rx_qw0;
-        trace_ram[{write_ptr, 3'd1}] <= rx_qw1;
-        trace_ram[{write_ptr, 3'd2}] <= rx_qw2;
-        trace_ram[{write_ptr, 3'd3}] <= rx_qw3;
-        trace_ram[{write_ptr, 3'd4}] <= rx_qw4;
-        trace_ram[{write_ptr, 3'd5}] <= rx_qw5;
-        trace_ram[{write_ptr, 3'd6}] <= rx_qw6;
-        trace_ram[{write_ptr, 3'd7}] <= rx_qw7;
-        write_ptr <= write_ptr + 1;
-        if (entry_count < DEPTH) entry_count <= entry_count + 1;
-        if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
-      end else if (capture_tx) begin
-        trace_ram[{write_ptr, 3'd0}] <= tx_qw0;
-        trace_ram[{write_ptr, 3'd1}] <= tx_qw1;
-        trace_ram[{write_ptr, 3'd2}] <= tx_qw2;
-        trace_ram[{write_ptr, 3'd3}] <= tx_qw3;
-        trace_ram[{write_ptr, 3'd4}] <= tx_qw4;
-        trace_ram[{write_ptr, 3'd5}] <= tx_qw5;
-        trace_ram[{write_ptr, 3'd6}] <= tx_qw6;
-        trace_ram[{write_ptr, 3'd7}] <= tx_qw7;
-        write_ptr <= write_ptr + 1;
+      // Trace capture: one registered 512-bit RAM write
+      if (capture_rx || capture_tx) begin
+        ram_wr_en   <= 1;
+        ram_wr_addr <= write_ptr;
+        ram_wr_data <= capture_rx ? rx_entry : tx_entry;
+        write_ptr   <= write_ptr + 1;
         if (entry_count < DEPTH) entry_count <= entry_count + 1;
         if (write_ptr == PTR_W'(DEPTH - 1)) full <= 1;
       end
@@ -231,76 +229,111 @@ module pcie_sniffer #(
   assign axi_bvalid  = wr_pending;
 
   //=========================================================================
-  // Read logic - combinational mux, registered output
+  // Read logic - pipelined so no stage has more than a couple of LUT levels
+  //
+  //   RD_IDLE : accept AR, latch address
+  //   RD_ADDR : mux status/last-TLP registers; start trace RAM read
+  //   RD_RAM  : RAM data valid next cycle
+  //   RD_QW   : select QW of the 512-bit trace word
+  //   RD_OUT  : drive axi_rdata/axi_rvalid
   //=========================================================================
-  logic [63:0] rdata_next;
-  logic rd_pending;
+  typedef enum logic [2:0] {
+    RD_IDLE,
+    RD_ADDR,
+    RD_RAM,
+    RD_QW,
+    RD_OUT
+  } rd_state_e;
+
+  rd_state_e rd_state;
   logic [12:0] rd_addr;
+  logic rd_is_trace;
+  logic [63:0] reg_data_r;  // status / last RX / last TX read data
+  logic [63:0] qw_data_r;  // selected QW of trace entry
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      rd_pending <= 0;
+      rd_state <= RD_IDLE;
       rd_addr <= 0;
+      rd_is_trace <= 0;
+      reg_data_r <= 0;
+      qw_data_r <= 0;
+      ram_rd_addr <= 0;
       axi_rdata <= 0;
       axi_rvalid <= 0;
     end else begin
-      if (axi_arvalid && axi_arready) begin
-        rd_pending <= 1;
-        rd_addr <= axi_araddr;
-      end else if (rd_pending && !axi_rvalid) begin
-        axi_rdata  <= rdata_next;
-        axi_rvalid <= 1;
-        rd_pending <= 0;
-      end else if (axi_rvalid && axi_rready) begin
-        axi_rvalid <= 0;
-      end
+      case (rd_state)
+        RD_IDLE: begin
+          if (axi_arvalid && axi_arready) begin
+            rd_addr  <= axi_araddr;
+            rd_state <= RD_ADDR;
+          end
+        end
+
+        RD_ADDR: begin
+          rd_is_trace <= (rd_addr >= 13'h100);
+          // Trace entry N at 0x100 + N*0x40, QW M at offset M*8
+          ram_rd_addr <= PTR_W'((rd_addr - 13'h100) >> 6);
+
+          reg_data_r  <= 64'hDEAD_0001;  // Default for debug (0x0C0-0x0FF)
+          if (rd_addr < 13'h040) begin
+            case (rd_addr[5:3])
+              3'd0:    reg_data_r <= {62'b0, full, running};  // 0x000
+              3'd1:    reg_data_r <= {{(56 - PTR_W) {1'b0}}, write_ptr};  // 0x008
+              3'd2:    reg_data_r <= {{(55 - PTR_W) {1'b0}}, entry_count};  // 0x010
+              3'd3:    reg_data_r <= {32'b0, rx_count};  // 0x018
+              3'd4:    reg_data_r <= {32'b0, tx_count};  // 0x020
+              3'd5:    reg_data_r <= {32'b0, global_timestamp};  // 0x028
+              default: reg_data_r <= 64'b0;
+            endcase
+          end else if (rd_addr < 13'h080) begin
+            case (rd_addr[5:3])
+              3'd0:    reg_data_r <= last_rx_hdr[63:0];  // 0x040
+              3'd1:    reg_data_r <= last_rx_hdr[127:64];  // 0x048
+              3'd2:    reg_data_r <= last_rx_data[63:0];  // 0x050
+              3'd3:    reg_data_r <= last_rx_data[127:64];  // 0x058
+              3'd4:    reg_data_r <= last_rx_data[191:128];  // 0x060
+              3'd5:    reg_data_r <= last_rx_data[255:192];  // 0x068
+              default: reg_data_r <= 64'b0;
+            endcase
+          end else if (rd_addr < 13'h0C0) begin
+            case (rd_addr[5:3])
+              3'd0:    reg_data_r <= last_tx_hdr[63:0];  // 0x080
+              3'd1:    reg_data_r <= last_tx_hdr[127:64];  // 0x088
+              3'd2:    reg_data_r <= last_tx_data[63:0];  // 0x090
+              3'd3:    reg_data_r <= last_tx_data[127:64];  // 0x098
+              3'd4:    reg_data_r <= last_tx_data[191:128];  // 0x0A0
+              3'd5:    reg_data_r <= last_tx_data[255:192];  // 0x0A8
+              default: reg_data_r <= 64'b0;
+            endcase
+          end
+          rd_state <= RD_RAM;
+        end
+
+        RD_RAM: begin
+          // ram_rd_data is loaded at the end of this cycle
+          rd_state <= RD_QW;
+        end
+
+        RD_QW: begin
+          qw_data_r <= ram_rd_data[rd_addr[5:3]*64+:64];
+          rd_state  <= RD_OUT;
+        end
+
+        RD_OUT: begin
+          if (!axi_rvalid) begin
+            axi_rdata  <= rd_is_trace ? qw_data_r : reg_data_r;
+            axi_rvalid <= 1;
+          end else if (axi_rready) begin
+            axi_rvalid <= 0;
+            rd_state   <= RD_IDLE;
+          end
+        end
+
+        default: rd_state <= RD_IDLE;
+      endcase
     end
   end
-  assign axi_arready = !rd_pending && !axi_rvalid;
-
-  // Read data mux
-  always_comb begin
-    rdata_next = 64'hDEAD_0001;  // Default for debug
-
-    if (rd_addr < 13'h040) begin
-      // Status registers 0x000-0x03F
-      case (rd_addr[5:3])
-        3'd0:    rdata_next = {62'b0, full, running};  // 0x000
-        3'd1:    rdata_next = {{(56 - PTR_W) {1'b0}}, write_ptr};  // 0x008
-        3'd2:    rdata_next = {{(55 - PTR_W) {1'b0}}, entry_count};  // 0x010
-        3'd3:    rdata_next = {32'b0, rx_count};  // 0x018
-        3'd4:    rdata_next = {32'b0, tx_count};  // 0x020
-        3'd5:    rdata_next = {32'b0, global_timestamp};  // 0x028
-        default: rdata_next = 64'b0;
-      endcase
-    end else if (rd_addr < 13'h080) begin
-      // Last RX TLP 0x040-0x07F
-      case (rd_addr[5:3])
-        3'd0:    rdata_next = last_rx_hdr[63:0];  // 0x040
-        3'd1:    rdata_next = last_rx_hdr[127:64];  // 0x048
-        3'd2:    rdata_next = last_rx_data[63:0];  // 0x050
-        3'd3:    rdata_next = last_rx_data[127:64];  // 0x058
-        3'd4:    rdata_next = last_rx_data[191:128];  // 0x060
-        3'd5:    rdata_next = last_rx_data[255:192];  // 0x068
-        default: rdata_next = 64'b0;
-      endcase
-    end else if (rd_addr < 13'h0C0) begin
-      // Last TX TLP 0x080-0x0BF
-      case (rd_addr[5:3])
-        3'd0:    rdata_next = last_tx_hdr[63:0];  // 0x080
-        3'd1:    rdata_next = last_tx_hdr[127:64];  // 0x088
-        3'd2:    rdata_next = last_tx_data[63:0];  // 0x090
-        3'd3:    rdata_next = last_tx_data[127:64];  // 0x098
-        3'd4:    rdata_next = last_tx_data[191:128];  // 0x0A0
-        3'd5:    rdata_next = last_tx_data[255:192];  // 0x0A8
-        default: rdata_next = 64'b0;
-      endcase
-    end else if (rd_addr >= 13'h100) begin
-      // Trace RAM 0x100+
-      // Entry N at 0x100 + N*0x40 (64 bytes each), QW M at offset M*8
-      // Calculate: entry_idx = (addr - 0x100) >> 6, qw_idx = (addr >> 3) & 7
-      rdata_next = trace_ram[{PTR_W'((rd_addr-13'h100)>>6), rd_addr[5:3]}];
-    end
-  end
+  assign axi_arready = (rd_state == RD_IDLE) && !axi_rvalid;
 
 endmodule
