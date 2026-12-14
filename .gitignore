@@ -21,3 +21,7 @@ tb/test_regression
 # Build logs
 build_*.log
 *.o
+tb/obj_dir_sim_server/
+tb/obj_dir_rx_fifo/
+tb/obj_dir_rx_fifo.build.log
+tb/sim_server.new

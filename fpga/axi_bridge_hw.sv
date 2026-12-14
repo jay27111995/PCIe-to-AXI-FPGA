@@ -2,7 +2,8 @@
 // axi_bridge_hw.sv - Qsys wrapper for top
 //
 // Adapts R-Tile 4-segment Avalon-ST interface to our single-segment design.
-// We only process one TLP at a time (segment 0 priority).
+// RX: rx_seg_fifo accepts all 4 segments (readyLatency 27) and feeds the
+// core one TLP at a time. TX: segment 0 only.
 //-----------------------------------------------------------------------------
 `timescale 1ps/1ps
 `default_nettype none
@@ -135,63 +136,73 @@ module axi_bridge_hw (
 );
 
     //=========================================================================
-    // RX: Select first valid segment (priority 0 > 1 > 2 > 3)
+    // RX: lossless 4-segment FIFO (R-Tile readyLatency = 27, up to 4 TLPs per
+    // cycle). Previously only the first valid segment was taken and the rest
+    // were silently dropped, which lost host BAR reads (completion timeouts).
     //=========================================================================
     logic [127:0] rx_hdr;
     logic [255:0] rx_data;
     logic         rx_sop, rx_eop, rx_hvalid, rx_dvalid;
     logic [2:0]   rx_bar;
+    logic         core_rx_ready;
+    logic         rx_fifo_overflow;
 
-    always_comb begin
-        if (rx_st0_hvalid_i) begin
-            rx_hdr    = rx_st0_header_i;
-            rx_data   = rx_st0_payload_i;
-            rx_sop    = rx_st0_sop_i;
-            rx_eop    = rx_st0_eop_i;
-            rx_hvalid = 1'b1;
-            rx_dvalid = rx_st0_dvalid_i;
-            rx_bar    = rx_st0_bar_i;
-        end else if (rx_st1_hvalid_i) begin
-            rx_hdr    = rx_st1_header_i;
-            rx_data   = rx_st1_payload_i;
-            rx_sop    = rx_st1_sop_i;
-            rx_eop    = rx_st1_eop_i;
-            rx_hvalid = 1'b1;
-            rx_dvalid = rx_st1_dvalid_i;
-            rx_bar    = rx_st1_bar_i;
-        end else if (rx_st2_hvalid_i) begin
-            rx_hdr    = rx_st2_header_i;
-            rx_data   = rx_st2_payload_i;
-            rx_sop    = rx_st2_sop_i;
-            rx_eop    = rx_st2_eop_i;
-            rx_hvalid = 1'b1;
-            rx_dvalid = rx_st2_dvalid_i;
-            rx_bar    = rx_st2_bar_i;
-        end else if (rx_st3_hvalid_i) begin
-            rx_hdr    = rx_st3_header_i;
-            rx_data   = rx_st3_payload_i;
-            rx_sop    = rx_st3_sop_i;
-            rx_eop    = rx_st3_eop_i;
-            rx_hvalid = 1'b1;
-            rx_dvalid = rx_st3_dvalid_i;
-            rx_bar    = rx_st3_bar_i;
-        end else begin
-            rx_hdr    = '0;
-            rx_data   = '0;
-            rx_sop    = 1'b0;
-            rx_eop    = 1'b0;
-            rx_hvalid = 1'b0;
-            rx_dvalid = 1'b0;
-            rx_bar    = '0;
-        end
-    end
+    rx_seg_fifo #(
+        .RL(27)
+    ) u_rx_fifo (
+        .clk        (Clk_i),
+        .rst_n      (Rstn_i),
+        .in_hvalid  ({rx_st3_hvalid_i, rx_st2_hvalid_i, rx_st1_hvalid_i, rx_st0_hvalid_i}),
+        .in_hdr     ({rx_st3_header_i, rx_st2_header_i, rx_st1_header_i, rx_st0_header_i}),
+        .in_data    ({rx_st3_payload_i, rx_st2_payload_i, rx_st1_payload_i, rx_st0_payload_i}),
+        .in_sop     ({rx_st3_sop_i, rx_st2_sop_i, rx_st1_sop_i, rx_st0_sop_i}),
+        .in_eop     ({rx_st3_eop_i, rx_st2_eop_i, rx_st1_eop_i, rx_st0_eop_i}),
+        .in_dvalid  ({rx_st3_dvalid_i, rx_st2_dvalid_i, rx_st1_dvalid_i, rx_st0_dvalid_i}),
+        .in_bar     ({rx_st3_bar_i, rx_st2_bar_i, rx_st1_bar_i, rx_st0_bar_i}),
+        .rx_ready   (rx_st_ready_o),
+        .out_ready  (core_rx_ready),
+        .out_hvalid (rx_hvalid),
+        .out_hdr    (rx_hdr),
+        .out_data   (rx_data),
+        .out_sop    (rx_sop),
+        .out_eop    (rx_eop),
+        .out_dvalid (rx_dvalid),
+        .out_bar    (rx_bar),
+        .overflow   (rx_fifo_overflow)
+    );
 
     //=========================================================================
-    // TX: Only use segment 0, tie off 1-3
+    // TX: Only use segment 0, tie off 1-3. The core's valid/ready handshake
+    // goes through tx_rl_adapter so beats obey the R-Tile readyLatency of 3.
     //=========================================================================
     logic [127:0] tx_hdr;
     logic [255:0] tx_data;
     logic         tx_sop, tx_eop, tx_hvalid, tx_dvalid;
+    logic [127:0] core_tx_hdr;
+    logic [255:0] core_tx_data;
+    logic         core_tx_sop, core_tx_eop, core_tx_hvalid, core_tx_dvalid;
+    logic         core_tx_ready;
+
+    tx_rl_adapter #(
+        .RL(3)
+    ) u_tx_rl (
+        .clk         (Clk_i),
+        .rst_n       (Rstn_i),
+        .core_hvalid (core_tx_hvalid),
+        .core_dvalid (core_tx_dvalid),
+        .core_sop    (core_tx_sop),
+        .core_eop    (core_tx_eop),
+        .core_hdr    (core_tx_hdr),
+        .core_data   (core_tx_data),
+        .core_ready  (core_tx_ready),
+        .tx_ready    (tx_st_ready_i),
+        .tx_hvalid   (tx_hvalid),
+        .tx_dvalid   (tx_dvalid),
+        .tx_sop      (tx_sop),
+        .tx_eop      (tx_eop),
+        .tx_hdr      (tx_hdr),
+        .tx_data     (tx_data)
+    );
 
     // Segment 0 - active
     assign tx_st0_header_o  = tx_hdr;
@@ -234,22 +245,24 @@ module axi_bridge_hw (
         .rx_st_hvalid         (rx_hvalid),
         .rx_st_dvalid         (rx_dvalid),
         .rx_st_bar            (rx_bar),
-        .rx_st_ready          (rx_st_ready_o),
+        .rx_st_ready          (core_rx_ready),
 
         // TX TLP
-        .tx_st_hdr            (tx_hdr),
-        .tx_st_data           (tx_data),
-        .tx_st_sop            (tx_sop),
-        .tx_st_eop            (tx_eop),
-        .tx_st_hvalid         (tx_hvalid),
-        .tx_st_dvalid         (tx_dvalid),
-        .tx_st_ready          (tx_st_ready_i),
+        .tx_st_hdr            (core_tx_hdr),
+        .tx_st_data           (core_tx_data),
+        .tx_st_sop            (core_tx_sop),
+        .tx_st_eop            (core_tx_eop),
+        .tx_st_hvalid         (core_tx_hvalid),
+        .tx_st_dvalid         (core_tx_dvalid),
+        .tx_st_ready          (core_tx_ready),
 
         // RX credits (we advertise to host)
         .rx_hcrdt_init        (rx_st_hcrdt_init_o),
+        .rx_hcrdt_init_ack    (rx_st_hcrdt_init_ack_i),
         .rx_hcrdt_update      (rx_st_hcrdt_update_o),
         .rx_hcrdt_update_cnt  (rx_st_hcrdt_update_cnt_o),
         .rx_dcrdt_init        (rx_st_dcrdt_init_o),
+        .rx_dcrdt_init_ack    (rx_st_dcrdt_init_ack_i),
         .rx_dcrdt_update      (rx_st_dcrdt_update_o),
         .rx_dcrdt_update_cnt  (rx_st_dcrdt_update_cnt_o),
 

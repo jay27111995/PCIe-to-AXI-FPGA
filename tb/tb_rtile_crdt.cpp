@@ -1,15 +1,22 @@
 // rtile_crdt Unit Test
-// Tests credit initialization, runtime credit return, and TX credit tracking
+//
+// Checks the R-Tile credit protocol as implemented by Intel's R-Tile example
+// application (altpcied_hwtcl.sv):
+//   RX: per type, init held until init_ack; then one update advertising 0
+//       (= infinite) credits; then init deasserted.
+//   TX: init acked; CPL credits tracked from PACKED counts
+//       (hdr update_cnt[5:4], data update_cnt[11:8] for CPL).
 
 #include "Vrtile_crdt.h"
 #include <cstdint>
 #include <cstdio>
 #include <verilated.h>
 
-Vrtile_crdt *dut;
-int cycle = 0;
+static Vrtile_crdt *dut;
+static int cycle = 0;
+static int pass = 0, fail = 0;
 
-void tick() {
+static void tick() {
   dut->clk = 0;
   dut->eval();
   dut->clk = 1;
@@ -17,365 +24,210 @@ void tick() {
   cycle++;
 }
 
-void reset() {
+static void reset() {
   dut->rst_n = 0;
+  dut->rx_hcrdt_init_ack = 0;
+  dut->rx_dcrdt_init_ack = 0;
   dut->tx_hcrdt_init = 0;
   dut->tx_hcrdt_update = 0;
   dut->tx_hcrdt_update_cnt = 0;
   dut->tx_dcrdt_init = 0;
   dut->tx_dcrdt_update = 0;
   dut->tx_dcrdt_update_cnt = 0;
-  dut->rx_cpl_hdr_ret = 0;
-  dut->rx_cpl_data_ret = 0;
-  dut->rx_cpl_data_cnt = 0;
   dut->tx_cpl_hdr_dec = 0;
   dut->tx_cpl_data_dec = 0;
   dut->tx_cpl_data_amt = 0;
-
   for (int i = 0; i < 5; i++)
     tick();
   dut->rst_n = 1;
   tick();
 }
 
+static void check(const char *name, bool ok, const char *detail = "") {
+  printf("  %s %s %s\n", ok ? "[OK] PASS" : "[X] FAIL", name, detail);
+  (ok ? pass : fail)++;
+}
+
+// Ack init like the HIP: ack follows init (combinationally sampled here)
+static void hip_ack(uint8_t hmask, uint8_t dmask) {
+  dut->rx_hcrdt_init_ack = dut->rx_hcrdt_init & hmask;
+  dut->rx_dcrdt_init_ack = dut->rx_dcrdt_init & dmask;
+}
+
+// Run the RX credit init with the given ack masks; records what was advertised
+struct RxObs {
+  int h_updates[3] = {0, 0, 0}, d_updates[3] = {0, 0, 0};
+  bool nonzero_cnt = false, update_before_ack = false;
+};
+
+static RxObs run_rx_init(int cycles, uint8_t hmask, uint8_t dmask,
+                         int ack_after = 0) {
+  RxObs o;
+  uint8_t hacked = 0, dacked = 0;
+  for (int i = 0; i < cycles; i++) {
+    if (i >= ack_after)
+      hip_ack(hmask, dmask);
+    else
+      hip_ack(0, 0);
+    dut->eval();
+    for (int t = 0; t < 3; t++) {
+      if (dut->rx_hcrdt_update >> t & 1) {
+        o.h_updates[t]++;
+        if (!(hacked >> t & 1))
+          o.update_before_ack = true;
+      }
+      if (dut->rx_dcrdt_update >> t & 1) {
+        o.d_updates[t]++;
+        if (!(dacked >> t & 1))
+          o.update_before_ack = true;
+      }
+    }
+    if (dut->rx_hcrdt_update_cnt || dut->rx_dcrdt_update_cnt)
+      o.nonzero_cnt = true;
+    hacked |= dut->rx_hcrdt_init & dut->rx_hcrdt_init_ack;
+    dacked |= dut->rx_dcrdt_init & dut->rx_dcrdt_init_ack;
+    tick();
+  }
+  return o;
+}
+
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
   dut = new Vrtile_crdt;
-
-  int pass = 0, fail = 0;
   printf("=== rtile_crdt Unit Test ===\n\n");
 
-  //=========================================================================
-  // Test 1: RX Credit Init FSM
-  //=========================================================================
-  printf("Test 1: RX Credit Init FSM\n");
+  //-------------------------------------------------------------------------
+  printf("Test 1: RX init is held until the HIP acks (no early updates)\n");
   reset();
-
-  // Should start in IDLE, then INIT after ~10 cycles
-  bool saw_init = false;
-  bool saw_update = false;
-  int init_cycles = 0;
-
-  for (int i = 0; i < 50 && !dut->init_done; i++) {
-    if (dut->rx_hcrdt_init == 0x7 && dut->rx_dcrdt_init == 0x7) {
-      saw_init = true;
-      init_cycles = i;
-    }
-    if (dut->rx_hcrdt_update == 0x7 && dut->rx_dcrdt_update == 0x7) {
-      saw_update = true;
-    }
-    tick();
+  {
+    RxObs o = run_rx_init(40, 0, 0); // never ack
+    bool held = dut->rx_hcrdt_init == 0x7 && dut->rx_dcrdt_init == 0x7;
+    int ups = 0;
+    for (int t = 0; t < 3; t++)
+      ups += o.h_updates[t] + o.d_updates[t];
+    check("init held, no updates, not done",
+          held && ups == 0 && !dut->init_done);
   }
 
-  if (dut->init_done && saw_init && saw_update) {
-    printf("  Init FSM completed after %d cycles\n", cycle);
-    printf("  [OK] PASS\n");
-    pass++;
-  } else {
-    printf("  [X] FAIL (init_done=%d, saw_init=%d, saw_update=%d)\n",
-           dut->init_done, saw_init, saw_update);
-    fail++;
+  //-------------------------------------------------------------------------
+  printf("\nTest 2: after ack: one update per type advertising 0 (infinite)\n");
+  reset();
+  {
+    RxObs o = run_rx_init(40, 0x7, 0x7, 10);
+    bool one_each = true;
+    for (int t = 0; t < 3; t++)
+      one_each &= (o.h_updates[t] == 1 && o.d_updates[t] == 1);
+    char d[128];
+    snprintf(d, sizeof(d), "(h=%d/%d/%d d=%d/%d/%d nonzero_cnt=%d early=%d)",
+             o.h_updates[0], o.h_updates[1], o.h_updates[2], o.d_updates[0],
+             o.d_updates[1], o.d_updates[2], o.nonzero_cnt,
+             o.update_before_ack);
+    check("exactly one update/type, cnt 0, none before ack",
+          one_each && !o.nonzero_cnt && !o.update_before_ack, d);
+    check("init deasserted and init_done",
+          dut->rx_hcrdt_init == 0 && dut->rx_dcrdt_init == 0 && dut->init_done);
   }
 
-  //=========================================================================
-  // Test 2: RX Credit Update Count (max during init)
-  //=========================================================================
-  printf("\nTest 2: RX Credit Update Counts\n");
+  //-------------------------------------------------------------------------
+  printf("\nTest 3: credit types complete independently\n");
   reset();
-
-  // During init phase, should advertise max credits
-  for (int i = 0; i < 20; i++)
-    tick(); // Get into UPDATE state
-
-  bool hdr_cnt_ok = (dut->rx_hcrdt_update_cnt == 63);
-  bool data_cnt_ok = (dut->rx_dcrdt_update_cnt == 4095);
-
-  if (hdr_cnt_ok && data_cnt_ok) {
-    printf("  Header credit count: %d (expected 63)\n",
-           dut->rx_hcrdt_update_cnt);
-    printf("  Data credit count: %d (expected 4095)\n",
-           dut->rx_dcrdt_update_cnt);
-    printf("  [OK] PASS\n");
-    pass++;
-  } else {
-    printf("  [X] FAIL (hdr=%d, data=%d)\n", dut->rx_hcrdt_update_cnt,
-           dut->rx_dcrdt_update_cnt);
-    fail++;
+  {
+    RxObs o = run_rx_init(40, 0x2, 0x2, 0); // only NP acked
+    bool ok = o.h_updates[1] == 1 && o.d_updates[1] == 1 &&
+              o.h_updates[0] == 0 && o.h_updates[2] == 0 &&
+              (dut->rx_hcrdt_init == 0x5) && (dut->rx_dcrdt_init == 0x5) &&
+              !dut->init_done;
+    check("NP done, P/CPL still waiting for ack", ok);
   }
 
-  //=========================================================================
-  // Test 3: TX Credit Init Ack
-  //=========================================================================
-  printf("\nTest 3: TX Credit Init Ack\n");
+  //-------------------------------------------------------------------------
+  printf("\nTest 4: TX credit init ack\n");
   reset();
-
-  // Wait for init to complete
-  while (!dut->init_done)
-    tick();
-
-  // Send TX credit init
-  dut->tx_hcrdt_init = 0x7; // All types
+  dut->tx_hcrdt_init = 0x7;
   dut->tx_dcrdt_init = 0x7;
   tick();
-
-  bool hdr_ack_ok = (dut->tx_hcrdt_init_ack == 0x7);
-  bool data_ack_ok = (dut->tx_dcrdt_init_ack == 0x7);
-
+  check("tx init acked",
+        dut->tx_hcrdt_init_ack == 0x7 && dut->tx_dcrdt_init_ack == 0x7);
   dut->tx_hcrdt_init = 0;
   dut->tx_dcrdt_init = 0;
   tick();
 
-  if (hdr_ack_ok && data_ack_ok) {
-    printf("  Header init ack: 0x%x (expected 0x7)\n", dut->tx_hcrdt_init_ack);
-    printf("  Data init ack: 0x%x (expected 0x7)\n", dut->tx_dcrdt_init_ack);
-    printf("  [OK] PASS\n");
-    pass++;
-  } else {
-    printf("  [X] FAIL (hdr_ack=0x%x, data_ack=0x%x)\n", dut->tx_hcrdt_init_ack,
-           dut->tx_dcrdt_init_ack);
-    fail++;
-  }
-
-  //=========================================================================
-  // Test 4: TX Credit Accumulation
-  //=========================================================================
-  printf("\nTest 4: TX Credit Accumulation\n");
+  //-------------------------------------------------------------------------
+  printf("\nTest 5: TX CPL credits use the packed CPL fields only\n");
   reset();
-  while (!dut->init_done)
+  {
+    // P and NP fields fully set, CPL field = 0 -> no CPL credits
+    dut->tx_hcrdt_update = 0x7;
+    dut->tx_hcrdt_update_cnt = 0x0F; // P=3, NP=3, CPL=0
+    dut->tx_dcrdt_update = 0x7;
+    dut->tx_dcrdt_update_cnt = 0x0FF; // P=15, NP=15, CPL=0
     tick();
-
-  // Initially no TX credits
-  if (dut->tx_cpl_hdr_ok || dut->tx_cpl_data_ok) {
-    printf("  [X] FAIL (should start with no credits)\n");
-    fail++;
-    goto test5;
-  }
-
-  // Add header credits (CPL type = bit 2)
-  dut->tx_hcrdt_update = 0x4; // CPL bit
-  dut->tx_hcrdt_update_cnt = 10;
-  tick();
-  dut->tx_hcrdt_update = 0;
-  tick();
-
-  // Add data credits
-  dut->tx_dcrdt_update = 0x4; // CPL bit
-  dut->tx_dcrdt_update_cnt = 100;
-  tick();
-  dut->tx_dcrdt_update = 0;
-  tick();
-
-  if (dut->tx_cpl_hdr_ok && dut->tx_cpl_data_ok) {
-    printf("  After adding 10 hdr + 100 data credits:\n");
-    printf("    tx_cpl_hdr_ok=%d, tx_cpl_data_ok=%d\n", dut->tx_cpl_hdr_ok,
-           dut->tx_cpl_data_ok);
-    printf("  [OK] PASS\n");
-    pass++;
-  } else {
-    printf("  [X] FAIL (hdr_ok=%d, data_ok=%d)\n", dut->tx_cpl_hdr_ok,
-           dut->tx_cpl_data_ok);
-    fail++;
-  }
-
-test5:
-  //=========================================================================
-  // Test 5: TX Credit Decrement
-  //=========================================================================
-  printf("\nTest 5: TX Credit Decrement\n");
-  reset();
-  while (!dut->init_done)
+    dut->tx_hcrdt_update = dut->tx_dcrdt_update = 0;
     tick();
-
-  // Add some credits first
-  dut->tx_hcrdt_update = 0x4;
-  dut->tx_hcrdt_update_cnt = 5;
-  tick();
-  dut->tx_hcrdt_update = 0;
-
-  dut->tx_dcrdt_update = 0x4;
-  dut->tx_dcrdt_update_cnt = 20;
-  tick();
-  dut->tx_dcrdt_update = 0;
-  tick();
-
-  // Decrement header credits one by one
-  for (int i = 0; i < 5; i++) {
-    dut->tx_cpl_hdr_dec = 1;
-    tick();
-    dut->tx_cpl_hdr_dec = 0;
-    tick();
-  }
-
-  // Should be out of header credits now
-  bool hdr_exhausted = !dut->tx_cpl_hdr_ok;
-
-  // Decrement data credits
-  dut->tx_cpl_data_dec = 1;
-  dut->tx_cpl_data_amt = 15;
-  tick();
-  dut->tx_cpl_data_dec = 0;
-  tick();
-
-  // Should still have 5 data credits
-  bool data_remaining = dut->tx_cpl_data_ok;
-
-  // Use remaining 5
-  dut->tx_cpl_data_dec = 1;
-  dut->tx_cpl_data_amt = 5;
-  tick();
-  dut->tx_cpl_data_dec = 0;
-  tick();
-
-  bool data_exhausted = !dut->tx_cpl_data_ok;
-
-  if (hdr_exhausted && data_remaining && data_exhausted) {
-    printf("  Header credits exhausted after 5 decrements\n");
-    printf("  Data credits exhausted after 15+5 decrements\n");
-    printf("  [OK] PASS\n");
-    pass++;
-  } else {
-    printf("  [X] FAIL (hdr_exh=%d, data_rem=%d, data_exh=%d)\n", hdr_exhausted,
-           data_remaining, data_exhausted);
-    fail++;
-  }
-
-  //=========================================================================
-  // Test 6: RX CPL Credit Return (runtime)
-  //=========================================================================
-  printf("\nTest 6: RX CPL Credit Return\n");
-  reset();
-  while (!dut->init_done)
-    tick();
-
-  // Clear any pending updates
-  tick();
-  tick();
-
-  // Return a header credit
-  dut->rx_cpl_hdr_ret = 1;
-  tick();
-  bool hdr_update_seen = (dut->rx_hcrdt_update & 0x4) != 0; // CPL bit
-  dut->rx_cpl_hdr_ret = 0;
-  tick();
-
-  // Return data credits
-  dut->rx_cpl_data_ret = 1;
-  dut->rx_cpl_data_cnt = 8;
-  tick();
-  bool data_update_seen = (dut->rx_dcrdt_update & 0x4) != 0;
-  bool data_cnt_ok2 = (dut->rx_dcrdt_update_cnt == 8);
-  dut->rx_cpl_data_ret = 0;
-  tick();
-
-  if (hdr_update_seen && data_update_seen && data_cnt_ok2) {
-    printf("  Header credit return triggered rx_hcrdt_update[CPL]\n");
-    printf("  Data credit return: cnt=%d\n", 8);
-    printf("  [OK] PASS\n");
-    pass++;
-  } else {
-    printf("  [X] FAIL (hdr_upd=%d, data_upd=%d, cnt_ok=%d)\n", hdr_update_seen,
-           data_update_seen, data_cnt_ok2);
-    fail++;
-  }
-
-  //=========================================================================
-  // Test 7: Multiple Credit Updates Accumulate
-  //=========================================================================
-  printf("\nTest 7: Multiple Credit Updates Accumulate\n");
-  reset();
-  while (!dut->init_done)
-    tick();
-
-  // Add credits in multiple batches
-  for (int i = 0; i < 5; i++) {
+    bool none = !dut->tx_cpl_hdr_ok && !dut->tx_cpl_data_ok;
+    // CPL field: hdr 3, data 15
     dut->tx_hcrdt_update = 0x4;
-    dut->tx_hcrdt_update_cnt = 10;
+    dut->tx_hcrdt_update_cnt = 3 << 4;
+    dut->tx_dcrdt_update = 0x4;
+    dut->tx_dcrdt_update_cnt = 15 << 8;
     tick();
-    dut->tx_hcrdt_update = 0;
+    dut->tx_hcrdt_update = dut->tx_dcrdt_update = 0;
     tick();
+    check("P/NP fields ignored, CPL field counted",
+          none && dut->tx_cpl_hdr_ok && dut->tx_cpl_data_ok);
   }
 
-  // Should have 50 header credits now
-  // Try to use 50
-  bool all_ok = true;
-  for (int i = 0; i < 50; i++) {
-    if (!dut->tx_cpl_hdr_ok) {
-      printf("  [X] FAIL: credit exhausted at iteration %d\n", i);
-      all_ok = false;
-      break;
-    }
-    dut->tx_cpl_hdr_dec = 1;
-    tick();
-    dut->tx_cpl_hdr_dec = 0;
-    tick();
-  }
-
-  // Should be exactly 0 now
-  if (all_ok && !dut->tx_cpl_hdr_ok) {
-    printf("  Accumulated 5x10=50 credits, used all 50\n");
-    printf("  [OK] PASS\n");
-    pass++;
-  } else if (all_ok) {
-    printf("  [X] FAIL: still have credits after 50 decrements\n");
-    fail++;
-  } else {
-    fail++;
-  }
-
-  //=========================================================================
-  // Test 8: Simultaneous update and decrement
-  // Note: In RTL, decrement happens after update in same always block,
-  // so decrement uses the OLD value (update is overwritten)
-  //=========================================================================
-  printf("\nTest 8: Simultaneous update and decrement\n");
+  //-------------------------------------------------------------------------
+  printf("\nTest 6: TX CPL credits accumulate and drain exactly\n");
   reset();
-  while (!dut->init_done)
-    tick();
-
-  // Start with some credits
-  dut->tx_hcrdt_update = 0x4;
-  dut->tx_hcrdt_update_cnt = 20;
-  tick();
-  dut->tx_hcrdt_update = 0;
-  tick();
-
-  // Simultaneously add and remove
-  // RTL: update sets cnt <= 20+5=25, then decrement sets cnt <= 20-1=19
-  // The decrement uses old value and wins (later in always block)
-  dut->tx_hcrdt_update = 0x4;
-  dut->tx_hcrdt_update_cnt = 5; // Add 5 (ignored due to decrement)
-  dut->tx_cpl_hdr_dec = 1;      // Remove 1
-  tick();
-  dut->tx_hcrdt_update = 0;
-  dut->tx_cpl_hdr_dec = 0;
-  tick();
-
-  // Should have 20 - 1 = 19 credits (update was overwritten)
-  // Drain them
-  int count = 0;
-  while (dut->tx_cpl_hdr_ok && count < 100) {
-    dut->tx_cpl_hdr_dec = 1;
-    tick();
-    dut->tx_cpl_hdr_dec = 0;
-    tick();
-    count++;
+  {
+    for (int i = 0; i < 5; i++) { // 5 x 3 = 15 header credits
+      dut->tx_hcrdt_update = 0x4;
+      dut->tx_hcrdt_update_cnt = 3 << 4;
+      tick();
+      dut->tx_hcrdt_update = 0;
+      tick();
+    }
+    int n = 0;
+    while (dut->tx_cpl_hdr_ok && n < 100) {
+      dut->tx_cpl_hdr_dec = 1;
+      tick();
+      dut->tx_cpl_hdr_dec = 0;
+      tick();
+      n++;
+    }
+    char d[64];
+    snprintf(d, sizeof(d), "(drained %d, expected 15)", n);
+    check("5 x 3 header credits", n == 15, d);
   }
 
-  if (count == 19) {
-    printf("  With simultaneous update+dec, decrement wins (uses old cnt)\n");
-    printf("  20 - 1 = 19 credits remaining\n");
-    printf("  [OK] PASS\n");
-    pass++;
-  } else {
-    printf("  [X] FAIL: expected 19 credits, got %d\n", count);
-    fail++;
+  //-------------------------------------------------------------------------
+  printf("\nTest 7: TX CPL data credits decrement by amount\n");
+  reset();
+  {
+    for (int i = 0; i < 2; i++) { // 2 x 15 = 30 data credits
+      dut->tx_dcrdt_update = 0x4;
+      dut->tx_dcrdt_update_cnt = 15 << 8;
+      tick();
+      dut->tx_dcrdt_update = 0;
+      tick();
+    }
+    dut->tx_cpl_data_dec = 1;
+    dut->tx_cpl_data_amt = 20;
+    tick();
+    dut->tx_cpl_data_dec = 0;
+    tick();
+    bool left = dut->tx_cpl_data_ok;
+    dut->tx_cpl_data_dec = 1;
+    dut->tx_cpl_data_amt = 10;
+    tick();
+    dut->tx_cpl_data_dec = 0;
+    tick();
+    check("30 - 20 leaves credits, - 10 more exhausts",
+          left && !dut->tx_cpl_data_ok);
   }
 
-  //=========================================================================
-  // Summary
-  //=========================================================================
   printf("\n=== Results: %d passed, %d failed ===\n", pass, fail);
-
   delete dut;
   return fail > 0 ? 1 : 0;
 }

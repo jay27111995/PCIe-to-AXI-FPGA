@@ -16,6 +16,9 @@ Vpcie_axi_bridge *dut;
 int cycle = 0;
 
 void tick() {
+  // HIP side of the RX credit init handshake: ack init (R-Tile protocol)
+  dut->rx_hcrdt_init_ack = dut->rx_hcrdt_init;
+  dut->rx_dcrdt_init_ack = dut->rx_dcrdt_init;
   dut->clk = 0;
   dut->eval();
 

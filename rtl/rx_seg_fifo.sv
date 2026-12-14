@@ -1,0 +1,216 @@
+//-----------------------------------------------------------------------------
+// rx_seg_fifo.sv - Lossless R-Tile RX segment FIFO
+//
+// The R-Tile RX Avalon-ST interface has 4 segments and readyLatency = 27
+// (from the generated IP .sopcinfo): it may present up to 4 TLPs per cycle,
+// and keeps presenting for 27 cycles after rx_st_ready drops. The sink must
+// accept everything it is given.
+//
+// This FIFO accepts every valid segment, every cycle, in segment order, and
+// hands TLPs to the core one at a time, only when the core is ready.
+//
+//   in segs ─► [stage0 regs] ─► [pack into 4 lanes] ─► lane FIFOs (M20K)
+//                                                         │ read in order
+//   core ◄── out_* (1 TLP when out_ready) ◄── [out reg] ◄─┘
+//
+// rx_ready is driven from occupancy, reserving room for the full readyLatency
+// window at 4 TLPs/cycle plus pipeline margin.
+//
+// Single-cycle TLPs only (each segment carries a complete TLP: header +
+// <= 32 bytes payload). This holds for all traffic this design produces /
+// accepts (BAR MWr/MRd of <= 8 bytes, CplD of <= 32 bytes).
+//-----------------------------------------------------------------------------
+module rx_seg_fifo #(
+    parameter int RL         = 27,  // R-Tile RX readyLatency
+    parameter int LANE_DEPTH = 64,  // entries per lane, 4 lanes
+    parameter int MARGIN     = 6    // cycles of slack for pipeline + ready reg
+) (
+    input logic clk,
+    input logic rst_n,
+
+    // R-Tile RX segments
+    input  logic [3:0]        in_hvalid,
+    input  logic [3:0][127:0] in_hdr,
+    input  logic [3:0][255:0] in_data,
+    input  logic [3:0]        in_sop,
+    input  logic [3:0]        in_eop,
+    input  logic [3:0]        in_dvalid,
+    input  logic [3:0][  2:0] in_bar,
+    output logic              rx_ready,   // to R-Tile rx_st_ready
+
+    // To core (single segment)
+    input  logic         out_ready,   // core can take a TLP this cycle
+    output logic         out_hvalid,
+    output logic [127:0] out_hdr,
+    output logic [255:0] out_data,
+    output logic         out_sop,
+    output logic         out_eop,
+    output logic         out_dvalid,
+    output logic [  2:0] out_bar,
+
+    output logic overflow  // sticky, should never be set
+);
+
+  localparam int EW = 128 + 256 + 1 + 1 + 1 + 3;  // entry width
+  localparam int AW = $clog2(LANE_DEPTH);
+  localparam int TOTAL = 4 * LANE_DEPTH;
+  localparam int RESERVE = 4 * (RL + MARGIN);
+  localparam int CW = $clog2(TOTAL + 1) + 1;
+  localparam logic [CW-1:0] READY_MAX = CW'(TOTAL - RESERVE);
+
+  initial begin
+    if (TOTAL <= RESERVE) $error("rx_seg_fifo: LANE_DEPTH too small for RL");
+  end
+
+  function automatic logic [2:0] popcount4(input logic [3:0] v);
+    return 3'(v[0]) + 3'(v[1]) + 3'(v[2]) + 3'(v[3]);
+  endfunction
+
+  //===========================================================================
+  // Stage 0: register R-Tile inputs (they come from far away on the die)
+  //===========================================================================
+  logic [3:0] v0;
+  logic [EW-1:0] e0[4];
+
+  always_ff @(posedge clk) begin
+    for (int i = 0; i < 4; i++)
+    e0[i] <= {in_bar[i], in_dvalid[i], in_eop[i], in_sop[i], in_data[i], in_hdr[i]};
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) v0 <= '0;
+    else v0 <= in_hvalid;
+  end
+
+  //===========================================================================
+  // Stage 1: pack valid segments round-robin into lanes, keeping order.
+  // Segment i goes to lane (wr_lane + #valid segments before i) mod 4.
+  //===========================================================================
+  logic [1:0] wr_lane;
+  logic [3:0] we1;
+  logic [EW-1:0] wd1[4];
+
+  logic [1:0] pre[4];
+  always_comb begin
+    pre[0] = 2'd0;
+    for (int i = 1; i < 4; i++) pre[i] = pre[i-1] + 2'(v0[i-1]);
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      we1 <= '0;
+      wr_lane <= '0;
+    end else begin
+      for (int l = 0; l < 4; l++) begin
+        we1[l] <= 1'b0;
+        for (int i = 0; i < 4; i++) if (v0[i] && ((wr_lane + pre[i]) == 2'(l))) we1[l] <= 1'b1;
+      end
+      wr_lane <= wr_lane + 2'(popcount4(v0));
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    for (int l = 0; l < 4; l++) begin
+      wd1[l] <= e0[0];
+      for (int i = 0; i < 4; i++) if (v0[i] && ((wr_lane + pre[i]) == 2'(l))) wd1[l] <= e0[i];
+    end
+  end
+
+  //===========================================================================
+  // Stage 2: lane FIFOs (one write + one synchronous read port each)
+  //===========================================================================
+  logic [AW-1:0] wptr [4];
+  logic [AW-1:0] rptr [4];
+  logic [EW-1:0] rdata[4];
+
+  for (genvar l = 0; l < 4; l++) begin : g_lane
+    (* ramstyle = "M20K" *)
+    logic [EW-1:0] mem[LANE_DEPTH];
+
+    always_ff @(posedge clk) begin
+      if (we1[l]) mem[wptr[l]] <= wd1[l];
+    end
+
+    // Continuous synchronous read of the lane head
+    always_ff @(posedge clk) begin
+      rdata[l] <= mem[rptr[l]];
+    end
+  end
+
+  //===========================================================================
+  // Read side: one read in flight, output register to the core.
+  //   avail : entries written into lane memories, not yet read
+  //===========================================================================
+  logic [CW-1:0] avail;
+  logic [1:0] rd_lane;
+  logic pend;
+  logic [1:0] pend_lane;
+  logic out_v;
+  logic [EW-1:0] out_d;
+
+  wire pop = out_v && out_ready;
+  wire issue = (avail != '0) && !pend && (!out_v || pop);
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      for (int l = 0; l < 4; l++) begin
+        wptr[l] <= '0;
+        rptr[l] <= '0;
+      end
+      avail <= '0;
+      rd_lane <= '0;
+      pend <= 1'b0;
+      pend_lane <= '0;
+      out_v <= 1'b0;
+    end else begin
+      for (int l = 0; l < 4; l++) if (we1[l]) wptr[l] <= wptr[l] + 1'b1;
+
+      // rdata[rd_lane] samples mem[rptr] at this edge -> valid next cycle
+      if (issue) begin
+        rptr[rd_lane] <= rptr[rd_lane] + 1'b1;
+        rd_lane <= rd_lane + 1'b1;
+        pend_lane <= rd_lane;
+      end
+      pend  <= issue;
+
+      avail <= avail + CW'(popcount4(we1)) - CW'(issue);
+
+      if (pend) out_v <= 1'b1;
+      else if (pop) out_v <= 1'b0;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (pend) out_d <= rdata[pend_lane];
+  end
+
+  //===========================================================================
+  // Occupancy -> rx_ready (registered). Counts every TLP from stage 0 until
+  // it is handed to the core.
+  //===========================================================================
+  logic [CW-1:0] occ;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      occ <= '0;
+      rx_ready <= 1'b0;
+      overflow <= 1'b0;
+    end else begin
+      occ <= occ + CW'(popcount4(v0)) - CW'(pop);
+      rx_ready <= (occ <= READY_MAX);
+      if (occ > CW'(TOTAL)) overflow <= 1'b1;
+    end
+  end
+
+  //===========================================================================
+  // To core
+  //===========================================================================
+  assign out_hvalid = pop;
+  assign out_hdr = out_d[127:0];
+  assign out_data = out_d[383:128];
+  assign out_sop = out_d[384] && pop;
+  assign out_eop = out_d[385] && pop;
+  assign out_dvalid = out_d[386] && pop;
+  assign out_bar = out_d[389:387];
+
+endmodule

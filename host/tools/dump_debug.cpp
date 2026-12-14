@@ -179,7 +179,7 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
          "---------"
          "------------\n");
 
-  uint32_t first_time_ns = 0;
+  uint32_t prev_time_ns = 0; // Delta = time since the previous entry
   for (int i = 0; i < to_dump && i < PCIE_DEPTH; i++) {
     uint64_t base = PCIE_TRACE + i * PCIE_ENTRY_SIZE;
     uint64_t qw0 = bar.read64(base);      // hdr[63:0]  - DW2, DW1
@@ -194,9 +194,8 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
     uint32_t cycles = (qw6 >> 1) & 0xFFFFFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
-    if (i == 0)
-      first_time_ns = time_ns;
-    uint32_t delta_ns = time_ns - first_time_ns;
+    int32_t delta_ns = (i == 0) ? 0 : (int32_t)(time_ns - prev_time_ns);
+    prev_time_ns = time_ns;
 
     // R-Tile header layout (128 bits):
     //   qw1[63:32] = DW0: fmt[31:29], type[28:24], tc[22:20], attr[18],
@@ -331,7 +330,7 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
          "---\n");
 
   uint32_t trace_base = base + 0x040;
-  uint32_t first_time_ns = 0;
+  uint32_t prev_time_ns = 0; // Delta = time since the previous entry
 
   for (int i = 0; i < to_dump && i < depth; i++) {
     uint64_t addr_base = trace_base + i * entry_size;
@@ -348,9 +347,8 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
     uint16_t beat_num = (qw2 >> 48) & 0xFFFF;
     uint32_t time_ns = cycles * CLOCK_PERIOD_NS;
 
-    if (i == 0)
-      first_time_ns = time_ns;
-    uint32_t delta_ns = time_ns - first_time_ns;
+    int32_t delta_ns = (i == 0) ? 0 : (int32_t)(time_ns - prev_time_ns);
+    prev_time_ns = time_ns;
 
     int resp_or_strb = qw3 & 0xFF; // strb (for W) or resp (for B/R)
     int phase = (qw3 >> 8) & 0x3;  // phase: 0=addr, 1=data, 2=resp

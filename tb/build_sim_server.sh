@@ -1,10 +1,15 @@
 #!/bin/bash
 set -e
+cd "$(dirname "$0")"
 
 echo "Building sim_server (co-simulation server)..."
 
-# Verilate the design
-verilator --cc --exe -Wall -Wno-fatal --top-module top \
+# Verilate the SAME top that goes into the bitstream: the R-Tile wrapper
+# (fpga/axi_bridge_hw.sv) around the core, with the file list used by
+# fpga/bridge_hw.tcl. Uses its own obj dir so other testbenches can't clash.
+OBJ=obj_dir_sim_server
+rm -rf "$OBJ"
+verilator --cc --exe -Wall -Wno-fatal --top-module axi_bridge_hw \
     -I../rtl \
     ../rtl/rtile_pkg.sv \
     ../rtl/rtile_crdt.sv \
@@ -14,20 +19,25 @@ verilator --cc --exe -Wall -Wno-fatal --top-module top \
     ../rtl/pcie_sniffer.sv \
     ../rtl/axi_sniffer.sv \
     ../rtl/top.sv \
+    ../rtl/rx_seg_fifo.sv \
+    ../rtl/tx_rl_adapter.sv \
+    ../fpga/axi_bridge_hw.sv \
     sim_server.cpp \
-    -CFLAGS "-I../../host/lib"
+    -CFLAGS "-I../../host/lib -O2" \
+    --Mdir "$OBJ"
 
 # Build
-make -C obj_dir -f Vtop.mk
+make -s -C "$OBJ" -f Vaxi_bridge_hw.mk
 
-# Copy executable
-cp obj_dir/Vtop sim_server
+# Replace the executable atomically (works even if an old server still runs)
+cp "$OBJ/Vaxi_bridge_hw" sim_server.new
+mv -f sim_server.new sim_server
 
 echo ""
 echo "Build complete: sim_server"
 echo ""
 echo "Usage:"
-echo "  ./sim_server [-v] [-s socket_path]"
+echo "  ./sim_server [-v] [-s socket_path] [model options, see -h]"
 echo ""
 echo "Then in another terminal:"
 echo "  cd ../host && ./dump_debug sim test"

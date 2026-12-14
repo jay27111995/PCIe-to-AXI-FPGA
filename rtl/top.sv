@@ -36,9 +36,11 @@ module top
 
     // Credits
     output logic [ 2:0] rx_hcrdt_init,
+    input  logic [ 2:0] rx_hcrdt_init_ack,
     output logic [ 2:0] rx_hcrdt_update,
     output logic [ 5:0] rx_hcrdt_update_cnt,
     output logic [ 2:0] rx_dcrdt_init,
+    input  logic [ 2:0] rx_dcrdt_init_ack,
     output logic [ 2:0] rx_dcrdt_update,
     output logic [11:0] rx_dcrdt_update_cnt,
     input  logic [ 2:0] tx_hcrdt_init,
@@ -193,9 +195,11 @@ module top
       .tx_st_ready,
       // Credits
       .rx_hcrdt_init,
+      .rx_hcrdt_init_ack,
       .rx_hcrdt_update,
       .rx_hcrdt_update_cnt,
       .rx_dcrdt_init,
+      .rx_dcrdt_init_ack,
       .rx_dcrdt_update,
       .rx_dcrdt_update_cnt,
       .tx_hcrdt_init,
