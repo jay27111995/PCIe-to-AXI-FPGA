@@ -65,11 +65,13 @@ Wall clock from DMA start command to completion status, includes:
 | AXI slave write | 8 bytes | ~2 ns (1 cycle) | Sniffer timestamps | Bridge → RAM: W handshake → B response |
 | AXI slave read | 8 bytes | ~4 ns (2 cycles) | Sniffer timestamps | Bridge → RAM: AR handshake → R data |
 
-#### DMA / Host Memory Access
+#### Host Memory Fetch
 
-| Transfer | Size | Time | Method | Description |
-|----------|------|------|--------|-------------|
-| Host memory fetch | 8B | ~3-4 μs | Sniffer | FPGA TX MRd → RX CplD (memory read latency) |
+| Metric | Access Size | Value | Method | Description |
+|--------|-------------|-------|--------|-------------|
+| Host memory fetch | 8B | ~3-4 μs | Sniffer timestamps | FPGA TX MRd → RX CplD (memory read latency) |
+
+- The first fetch likely includes an IOMMU IOTLB miss (page-table walk for the freshly mapped DMA buffer), so it is slower than later fetches.
 
 ### Design v2 (Build 0x19, commit 17977b9)
 
@@ -96,7 +98,7 @@ Wall clock from DMA start command to completion status, includes:
 | Host memory fetch, first | 32 bytes | ~2.3 us | Sniffer: TX MRd → RX CplD (`dma_test latency`) |
 | Host memory fetch, next | 32 bytes | ~0.63 us | Same trace, following MRd → CplD |
 
-#### DMA / Host Memory Access
+#### DMA Functional Results
 
 | Transfer | Size | Result |
 |----------|------|--------|
@@ -116,7 +118,7 @@ See the host memory fetch latency above for the DMA read path.
 
 #### Notes
 - The first BAR read after each tool start takes ~6.4 us (one-time; excluded above).
-- The first host memory fetch includes the IOMMU translation of the freshly mapped DMA buffer.
+- The first host memory fetch likely includes an IOMMU IOTLB miss (page-table walk for the freshly mapped DMA buffer); later fetches hit the IOTLB.
 - All DMA runs verify the data.
 
 ### v1 vs v2 Comparison
