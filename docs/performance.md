@@ -98,19 +98,21 @@ Wall clock from DMA start command to completion status, includes:
 
 #### DMA / Host Memory Access
 
-| Transfer | Size | Time | Runs |
-|----------|------|------|------|
-| H2C | 64 B | ~6.4 us (6.05-6.98) | 10/10 PASS |
-| C2H | 256 B | ~4.9 us (4.44-5.65) | 10/10 PASS |
-| H2C | 8 / 64 / 256 / 1024 / 4096 B | 3.94 / 4.72 / 8.06 / 24.74 / 90.04 us | 1 each, PASS |
-| C2H | 8 / 64 / 256 / 1024 / 4096 B | 2.97 / 2.91 / 3.81 / 3.77 / 5.95 us | 1 each, PASS |
+| Transfer | Size | Result |
+|----------|------|--------|
+| H2C | 8 / 64 / 256 / 1024 / 4096 B | PASS (data verified) |
+| C2H | 8 / 64 / 256 / 1024 / 4096 B | PASS (data verified) |
+| H2C 64 B x10, C2H 256 B x10 | repeated | 20/20 PASS |
+
+Whole-transfer times are intentionally not reported: host wall clock includes status-polling
+overhead (~0.7 us per poll), and C2H "done" only means the posted writes were issued.
+See the host memory fetch latency above for the DMA read path.
 
 #### Throughput (derived)
 
 | Direction | Size | Throughput | Limit |
 |-----------|------|------------|-------|
-| H2C | 4 KB | ~45 MB/s | 1 outstanding 32 B read, ~0.63 us round trip |
-| C2H | 4 KB | ~0.7 GB/s (upper bound) | Measured time dominated by status polling |
+| H2C | 4 KB | ~50 MB/s (estimate) | 1 outstanding 32 B read, ~0.63 us round trip (sniffer) |
 
 #### Notes
 - The first BAR read after each tool start takes ~6.4 us (one-time; excluded above).

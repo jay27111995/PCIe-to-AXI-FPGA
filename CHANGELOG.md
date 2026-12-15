@@ -39,9 +39,6 @@
 | AXI write (W→B) | Host→FPGA | 2 ns (1 cycle) |
 | AXI read (AR→R) | Host→FPGA | 6 ns (3 cycles) |
 | DMA read from host (first / next) | FPGA→Host→FPGA | ~2.3 us / ~0.63 us |
-| DMA H2C transfer (64B) | Host→FPGA | ~6.4 us |
-| DMA C2H transfer (256B) | FPGA→Host | ~4.9 us |
-| DMA H2C / C2H transfer (4KB) | both | ~90 us / ~6 us |
 
 ### Simulation Benchmarks (500 MHz)
 | Metric | Value |
@@ -91,8 +88,6 @@
 | AXI write (W→B) | Host→FPGA | ~2 ns (1 cycle) |
 | AXI read (AR→R) | Host→FPGA | ~4 ns (2 cycles) |
 | DMA read from host | FPGA→Host→FPGA | ~3-4 μs |
-| DMA H2C transfer (64B) | Host→FPGA | ~11 μs |
-| DMA C2H transfer (256B) | FPGA→Host | ~1.5 μs |
 
 ### Simulation Benchmarks (500 MHz)
 | Metric | Value |
