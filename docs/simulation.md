@@ -16,7 +16,7 @@ module load verilator/5.024  # If using modules
 ./run.sh
 ```
 
-Runs 13 tests:
+Runs 18 tests:
 1. RAM write/read
 2. RAM multiple addresses
 3. Debug register read
@@ -30,6 +30,25 @@ Runs 13 tests:
 11. PCIe Sniffer control
 12. AXI Slave Sniffer
 13. AXI Master Sniffer
+14. 32-bit BAR access (1-DW MWr/MRd, as `writel`/`readl`)
+15. CplD Length / Byte Count / Lower Address (multi-CplD, odd length)
+16. MSI-X mask and Pending Bit Array
+17. irq_en gating and 64-bit MSI-X address (4DW header)
+18. Address decode (MSI-X region, unmapped space)
+
+Test 10 programs MSI-X vector 0 with 32-bit writes like Linux, runs a C2H DMA
+and checks the message (3DW header, Length 1, BE F/0, address/data) arrives
+after every data MWr.
+
+### MSI-X Table Unit Test
+
+```bash
+./run_msix_table.sh
+```
+
+9 checks: reset state, DW-granular programming, mask/PBA, unprogrammed
+vector, backpressure (stable message until accepted), vector priority,
+coalescing, read-only PBA.
 
 ### DMA Burst Tests
 
@@ -80,7 +99,9 @@ Terminal 2 - Run host tools:
 cd host
 ./dump_debug sim test
 ./dma_test sim h2c 64
+./dma_test sim irq 256 5     # DMA completion by MSI-X
 ./dump_debug sim dma 10
+./dump_debug sim msix
 ```
 
 ### Protocol
@@ -94,6 +115,13 @@ Defined in `lib/sim_protocol.h`:
 | SIM_CMD_DMA_MAP | Map DMA region                 |
 | SIM_CMD_DMA_READ| Read from simulated host memory|
 | SIM_CMD_DMA_WRITE| Write to simulated host memory|
+| SIM_CMD_READ32 / WRITE32 | 1-DW MRd/MWr, exactly as a CPU `readl`/`writel` |
+| SIM_CMD_IRQ_WAIT | Wait for an MSI/MSI-X message (MWr to 0xFEExxxxx) |
+
+The server checks every TLP the design sends: Byte Enable rules, 3DW header
+for addresses below 4 GB, CplD Length / Byte Count / Lower Address and RCB.
+Violations are printed and counted in the stats (`TLP RULE VIOLATIONS`,
+`BAD COMPLETIONS`, `RCB VIOLATIONS`).
 
 ## Directory Structure
 

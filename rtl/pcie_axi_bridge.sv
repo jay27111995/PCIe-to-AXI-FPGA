@@ -176,6 +176,8 @@ module pcie_axi_bridge
 
   wire  [ 7:0] cpl_rx_tag = rx_st_hdr[47:40];
   wire  [ 7:0] wstrb_from_be = {rx_lbe, rx_fbe};
+  // 1-DW request to the upper DW of a 64-bit word (offset +4)
+  wire         rx_dw1_hi = (rx_len == 10'd1) && rx_addr[2];
 
   //=========================================================================
   // Completer ID Auto-Capture
@@ -468,6 +470,8 @@ module pcie_axi_bridge
   logic      [  3:0] bar_req_fbe;  // First byte enable (from MRd)
   logic      [  3:0] bar_req_lbe;  // Last byte enable (from MRd)
   logic              bar_first_cpl;  // Is this the first CplD?
+  logic              bar_dw1_hi;  // 1-DW read of the upper DW of a QW
+  logic      [  3:0] bar_cpl_dw;  // DWs carried by the current CplD
   logic      [ 63:0] bar_cpl_data;
   logic      [  1:0] bar_cpl_status;
 
@@ -512,6 +516,8 @@ module pcie_axi_bridge
       bar_req_fbe <= 0;
       bar_req_lbe <= 0;
       bar_first_cpl <= 0;
+      bar_dw1_hi <= 0;
+      bar_cpl_dw <= 0;
       dma_turn <= 0;
     end else begin
       tx_cpl_hdr_dec <= 0;
@@ -538,8 +544,15 @@ module pcie_axi_bridge
             dma_turn <= dma_tx_pending;
             s_axi_awaddr <= rx_addr[AXI_ADDR_W-1:0];
             s_axi_awvalid <= 1;
-            s_axi_wdata <= rx_st_data[AXI_DATA_W-1:0];
-            s_axi_wstrb <= wstrb_from_be;
+            // Payload DW0 is always in data[31:0]. A 1-DW write to the upper
+            // DW of a QW (addr[2]=1, e.g. Linux writel) goes to lanes [7:4].
+            if (rx_dw1_hi) begin
+              s_axi_wdata <= {rx_st_data[31:0], rx_st_data[31:0]};
+              s_axi_wstrb <= {rx_fbe, 4'b0000};
+            end else begin
+              s_axi_wdata <= rx_st_data[AXI_DATA_W-1:0];
+              s_axi_wstrb <= wstrb_from_be;
+            end
             s_axi_wvalid <= 1;
             tx_state <= TX_BAR_WR_ADDR;
           end else if (rx_is_mrd && rx_st_bar == 3'd0) begin
@@ -552,6 +565,7 @@ module pcie_axi_bridge
             bar_req_fbe <= rx_fbe;
             bar_req_lbe <= rx_lbe;
             bar_first_cpl <= 1;
+            bar_dw1_hi <= rx_dw1_hi;
             // Calculate total bytes: len * 4, adjusted by byte enables
             // For len=1: bytes = popcount(fbe)
             // For len>1: bytes = (len-2)*4 + popcount(fbe) + popcount(lbe)
@@ -609,7 +623,8 @@ module pcie_axi_bridge
 
             // Store 64-bit (2 DW = 8 bytes) data into buffer
             case (bar_dw_count[2:1])  // Which 64-bit slot (0-3)
-              2'd0: bar_cpl_buffer[63:0] <= s_axi_rdata;
+              // A 1-DW read at offset +4 returns the upper DW as CplD DW0
+              2'd0: bar_cpl_buffer[63:0] <= bar_dw1_hi ? {32'b0, s_axi_rdata[63:32]} : s_axi_rdata;
               2'd1: bar_cpl_buffer[127:64] <= s_axi_rdata;
               2'd2: bar_cpl_buffer[191:128] <= s_axi_rdata;
               2'd3: bar_cpl_buffer[255:192] <= s_axi_rdata;
@@ -634,12 +649,12 @@ module pcie_axi_bridge
         end
 
         TX_BAR_CPL: begin
-          // Calculate bytes in this CplD (dw_count is what we collected)
-          // After last AXI read, bar_dw_count was updated
-          logic [5:0] cpl_bytes_this;
+          // DWs in this CplD: what was collected (whole 64-bit beats),
+          // capped at the DWs still owed, so odd-length requests (e.g. a
+          // 1-DW readl) get a CplD whose Length matches the request.
           logic [3:0] cpl_dw_this;
-          cpl_dw_this = bar_dw_count;  // DWs collected
-          cpl_bytes_this = {cpl_dw_this, 2'b00};  // * 4
+          cpl_dw_this = (bar_bytes_remaining[11:2] < {6'b0, bar_dw_count}) ? bar_bytes_remaining[5:2] : bar_dw_count;
+          bar_cpl_dw <= cpl_dw_this;
 
           // Build CplD TLP header
           tx_st_sop <= 1;
@@ -679,14 +694,15 @@ module pcie_axi_bridge
             tx_st_sop <= 0;
             tx_st_eop <= 0;
 
-            // Update byte count (sent bar_dw_count * 4 bytes)
-            bar_bytes_remaining <= bar_bytes_remaining - {6'b0, bar_dw_count, 2'b00};
-            // Update lower addr for next CplD
-            bar_req_lower_addr <= bar_req_lower_addr + {bar_dw_count[2:0], 2'b00};
+            // Update byte count (sent bar_cpl_dw * 4 bytes)
+            bar_bytes_remaining <= bar_bytes_remaining - {6'b0, bar_cpl_dw, 2'b00};
+            // Lower Address of the next CplD = first byte it carries
+            // (full 4-bit DW count: an 8-DW CplD advances by 32 bytes)
+            bar_req_lower_addr <= bar_req_lower_addr + {1'b0, bar_cpl_dw, 2'b00};
             bar_first_cpl <= 0;
 
             // More data to read?
-            if (bar_bytes_remaining > {6'b0, bar_dw_count, 2'b00}) begin
+            if (bar_bytes_remaining > {6'b0, bar_cpl_dw, 2'b00}) begin
               // Reset buffer for next CplD
               bar_dw_count <= 0;
               bar_cpl_buffer <= 256'b0;
@@ -765,33 +781,52 @@ module pcie_axi_bridge
         end
 
         //-------------------------------------------------------------
-        // MSI-X: Send interrupt to host
+        // MSI-X: Send interrupt to host (1-DW posted MWr of Message Data)
+        // PCIe rules: Length=1 requires Last BE=0000, and addresses below
+        // 4 GB (x86 MSI window 0xFEExxxxx) must use the 3DW header.
         //-------------------------------------------------------------
         TX_MSIX: begin
-          // Build MSI-X MWr TLP header (4DW with 1DW data)
           tx_st_sop <= 1;
           tx_st_eop <= 1;
           tx_st_hvalid <= 1;
           tx_st_dvalid <= 1;
           msix_ready <= 1;
-          tx_hdr_r <= {
-            // DW0: Fmt=011 (4DW+data), Type=00000 (MWr), Length=1DW
-            {
-              3'b011, 5'b00000, 8'b0, 6'b0, 10'd1
-            },
-            // DW1: Requester ID (us), Tag=0, First/Last BE
-            {
-              completer_id, 8'h00, 4'hF, 4'hF
-            },
-            // DW2: MSI-X address[63:32]
-            msix_addr[63:32],
-            // DW3: MSI-X address[31:2], reserved
-            {
-              msix_addr[31:2], 2'b00
-            }
-          };
+          if (msix_addr[63:32] == 32'b0) begin
+            tx_hdr_r <= {
+              // DW0: Fmt=010 (3DW+data), Type=00000 (MWr), Length=1DW
+              {
+                3'b010, 5'b00000, 8'b0, 6'b0, 10'd1
+              },
+              // DW1: Requester ID (us), Tag=0, Last BE=0, First BE=F
+              {
+                completer_id, 8'h00, 4'h0, 4'hF
+              },
+              // DW2: Address[31:2], reserved
+              {
+                msix_addr[31:2], 2'b00
+              },
+              32'b0
+            };
+          end else begin
+            tx_hdr_r <= {
+              // DW0: Fmt=011 (4DW+data), Type=00000 (MWr), Length=1DW
+              {
+                3'b011, 5'b00000, 8'b0, 6'b0, 10'd1
+              },
+              // DW1: Requester ID (us), Tag=0, Last BE=0, First BE=F
+              {
+                completer_id, 8'h00, 4'h0, 4'hF
+              },
+              // DW2: Address[63:32]
+              msix_addr[63:32],
+              // DW3: Address[31:2], reserved
+              {
+                msix_addr[31:2], 2'b00
+              }
+            };
+          end
           tx_data_r <= {224'b0, msix_data};
-          tx_state <= TX_SEND;
+          tx_state  <= TX_SEND;
         end
 
         //-------------------------------------------------------------

@@ -1,5 +1,62 @@
 # Changelog
 
+## v3.0 - unreleased (MSI-X DMA completion)
+
+**DMA completion by MSI-X interrupt. Simulation verified; FPGA build and
+hardware test pending.**
+
+- **Commit:** -
+- **SOF:** - (to be built as revid 0x1A)
+- **Tag:** -
+
+### Changes
+- New `msix_table.sv`: MSI-X Table (4 vectors) + PBA at BAR0 0x8000 / 0x8800,
+  per-vector mask (reset masked), pending bits, lowest vector first. Vector 0 =
+  DMA done when `ctrl.irq_en` is set. Replaces the hard-coded MSI-X at
+  0xFEE00000 / data 0.
+- R-Tile IP: PF0 MSI-X capability enabled (table size 4, BIR 0, table offset
+  0x8000, PBA offset 0x8800).
+- Address decode extended to bits [15:12]: 0x8000+ no longer aliases the DMA
+  registers; 0x9000-0xFFFF is unmapped (reads 0, writes ignored).
+- Bridge fixes (all found while making Linux `writel`/`readl` of the MSI-X
+  table work; host tools only used 64-bit accesses before):
+  - MSI-X MWr: Last BE was F for a 1-DW TLP (malformed) and the 4DW header
+    was used for a < 4 GB address. Now Last BE = 0, 3DW header below 4 GB.
+  - 1-DW BAR read returned a 2-DW CplD (Length must match the request).
+  - 1-DW BAR write/read at offset +4 hit the lower DW.
+  - Lower Address of the 2nd and later CplDs of a multi-CplD read did not
+    advance after an 8-DW CplD (64 B read: second CplD had LA 0x00, not 0x20).
+    Likely cause of the host hang seen with a 64 B (AVX-512) BAR read on 0x0D.
+- Host: `dma_test h2c_irq | c2h_irq | irq [size] [iters]` (vfio MSI-X eventfd,
+  timed start write -> interrupt, C2H data checked at interrupt time);
+  `dump_debug msix`; trace decoder shows the correct 3DW address and BEs.
+- Co-sim: 32-bit MMIO issues real 1-DW TLPs; MSI window (0xFEExxxxx) delivered
+  as interrupts (`SIM_CMD_IRQ_WAIT`); TLP rule checker (BE rules, 3DW/4DW,
+  CplD Length / Byte Count / Lower Address / RCB).
+- New tests: integration 14-18, Test 10 rewritten, `run_msix_table.sh`.
+
+### Test Results
+| Test | Result |
+|------|--------|
+| Simulation integration (tb/run.sh) | 18/18 PASS |
+| Simulation regression (tb/run_tests.sh) | 7/7 PASS |
+| MSI-X table unit test | 9/9 PASS |
+| DMA burst / rx_seg_fifo / rtile_crdt / bridge / sniffer unit tests | 13/13, 4/4, 8/8, 5/5, 6/6 PASS |
+| Co-sim `dma_test sim irq` 8 B - 4 KB, both directions | PASS, 0 TLP rule / completion / RCB violations |
+| Co-sim with 30 % TX backpressure | PASS |
+
+### Simulation Benchmarks (500 MHz)
+Unchanged from v2.0: read 12 ns, write 26 ns, 0.57 / 0.88 GB/s.
+
+### Known Issues
+- Not yet built or tested on hardware.
+- MSI-X Enable / Function Mask are not observed (no R-Tile configuration
+  output interface); per-vector mask and address check are used instead.
+- CplDs are at most 32 B, so BAR reads > 32 B are split off the 64 B RCB.
+- PCIe link trains at 16 GT/s (Gen4); `bw_test` not re-tested.
+
+---
+
 ## v2.0 - 2026-12-14 (R-Tile Protocol Fixes, 500 MHz Timing)
 
 **DMA working at all sizes (8 B - 4 KB) on hardware, 500 MHz timing met.**

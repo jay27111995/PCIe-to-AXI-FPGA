@@ -43,6 +43,7 @@ Test individual modules in isolation with dedicated testbenches.
 |------|---------|-------------|
 | AXI RAM | `./run_burst_test.sh` | Tests axi_ram.sv burst operations |
 | DMA Engine | `./run_dma_burst_test.sh` | Tests DMA H2C/C2H with various burst lengths |
+| MSI-X Table | `./run_msix_table.sh` | Tests msix_table.sv (mask, PBA, priority) |
 
 **When to update:**
 - When changing module interface (ports, signals)
@@ -55,7 +56,7 @@ Test the complete system with PCIe TLP simulation.
 
 | Test | Command | Description |
 |------|---------|-------------|
-| Integration | `./run.sh` | 13 end-to-end tests via tb_rtile.cpp |
+| Integration | `./run.sh` | 18 end-to-end tests via tb_rtile.cpp |
 
 **Tests included:**
 1. RAM write/read
@@ -67,10 +68,15 @@ Test the complete system with PCIe TLP simulation.
 7. Multi-CplD BAR read (64 bytes)
 8. Large multi-CplD BAR read (256 bytes)
 9. Odd-length BAR read (10 DW)
-10. DMA with MSI-X interrupt
+10. DMA with MSI-X interrupt (ordering after data, TLP format)
 11. PCIe Sniffer control
 12. AXI Slave Sniffer
 13. AXI Master Sniffer (with burst fields)
+14. 32-bit BAR access (1-DW MWr/MRd)
+15. CplD Length / Byte Count / Lower Address
+16. MSI-X mask and Pending Bit Array
+17. irq_en gating and 64-bit MSI-X address
+18. Address decode (MSI-X region, unmapped space)
 
 **When to update:**
 - When changing signal encoding or trace formats
@@ -119,7 +125,7 @@ cd tb/
 ./run_dma_burst_test.sh   # DMA engine burst tests
 
 # Integration tests  
-./run.sh                  # Full system tests (13 tests)
+./run.sh                  # Full system tests (18 tests)
 
 # Full regression
 ./run_tests.sh            # Everything + benchmarks
@@ -257,7 +263,8 @@ Expected output: All tests pass with 0 failures.
 
 ### Medium Priority
 
-- [ ] **DMA interrupt support** - MSI-X infrastructure exists but not fully tested on hardware
+- [ ] **DMA interrupt support** - MSI-X implemented in v3 (simulation verified); hardware test pending
+- [ ] **CplD RCB splitting** - reads > 32 B are split at 32 B, not at the 64 B RCB
 - [ ] **Larger DMA transfers** - Currently limited to 4KB RAM, could add scatter-gather for bigger transfers
 
 ### Performance Improvements (see [Performance](performance.md))

@@ -164,9 +164,9 @@ proc do_create_pcie_bridge {} {
 	set_component_parameter_value core16_pf0_pci_msi_multiple_msg_cap_hwtcl {1}
 	set_component_parameter_value core16_pf0_pci_msix_bir_hwtcl {0}
 	set_component_parameter_value core16_pf0_pci_msix_pba_hwtcl {0}
-	set_component_parameter_value core16_pf0_pci_msix_pba_offset_hwtcl {0.0}
-	set_component_parameter_value core16_pf0_pci_msix_table_offset_hwtcl {0.0}
-	set_component_parameter_value core16_pf0_pci_msix_table_size_hwtcl {0}
+	set_component_parameter_value core16_pf0_pci_msix_pba_offset_hwtcl {34816.0}
+	set_component_parameter_value core16_pf0_pci_msix_table_offset_hwtcl {32768.0}
+	set_component_parameter_value core16_pf0_pci_msix_table_size_hwtcl {3}
 	set_component_parameter_value core16_pf0_pci_msix_table_size_vfcomm_cs2_hwtcl {0}
 	set_component_parameter_value core16_pf0_pci_type0_device_id_hwtcl {0xcafe}
 	set_component_parameter_value core16_pf0_pci_type0_vendor_id_user_hwtcl {0x1234}
@@ -953,7 +953,7 @@ proc do_create_pcie_bridge {} {
 	set_component_parameter_value core16_virtual_pf0_ltr_cap_enable_hwtcl {0}
 	set_component_parameter_value core16_virtual_pf0_msi_64b_addressing_user_hwtcl {0}
 	set_component_parameter_value core16_virtual_pf0_msi_enable_user_hwtcl {0}
-	set_component_parameter_value core16_virtual_pf0_msix_enable_user_hwtcl {0}
+	set_component_parameter_value core16_virtual_pf0_msix_enable_user_hwtcl {1}
 	set_component_parameter_value core16_virtual_pf0_pasid_cap_enable_hwtcl {0}
 	set_component_parameter_value core16_virtual_pf0_prs_ext_cap_enable_hwtcl {0}
 	set_component_parameter_value core16_virtual_pf0_ras_des_cap_enable_hwtcl {0}

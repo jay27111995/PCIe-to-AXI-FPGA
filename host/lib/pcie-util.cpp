@@ -3,12 +3,16 @@
 #include <assert.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <vector>
 
 void PCIe::Function::findIommuGroup() {
   std::string iommuGroupPath =
@@ -56,7 +60,83 @@ PCIe::Function::Function(const std::string &deviceStr) : mDeviceStr(deviceStr) {
   }
 }
 
-PCIe::Function::~Function() {}
+PCIe::Function::~Function() { disableMsix(); }
+
+bool PCIe::Function::enableMsix() {
+  struct vfio_irq_info info = {.argsz = sizeof(info)};
+  info.index = VFIO_PCI_MSIX_IRQ_INDEX;
+  if (ioctl(mDeviceFd, VFIO_DEVICE_GET_IRQ_INFO, &info) < 0 || info.count < 1) {
+    fprintf(stderr, "MSI-X: device has no MSI-X vectors (bitstream without the "
+                    "MSI-X capability?)\n");
+    return false;
+  }
+  if (mMsixFd < 0)
+    mMsixFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (mMsixFd < 0) {
+    perror("MSI-X: eventfd");
+    return false;
+  }
+
+  // One vector (0), signalled through mMsixFd
+  std::vector<uint8_t> buf(sizeof(struct vfio_irq_set) + sizeof(int32_t));
+  auto *set = reinterpret_cast<struct vfio_irq_set *>(buf.data());
+  set->argsz = buf.size();
+  set->flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
+  set->index = VFIO_PCI_MSIX_IRQ_INDEX;
+  set->start = 0;
+  set->count = 1;
+  int32_t fd = mMsixFd;
+  memcpy(set->data, &fd, sizeof(fd));
+  if (ioctl(mDeviceFd, VFIO_DEVICE_SET_IRQS, set) < 0) {
+    perror("MSI-X: VFIO_DEVICE_SET_IRQS");
+    return false;
+  }
+  printf("MSI-X enabled: %u vector(s) available, using vector 0\n", info.count);
+  return true;
+}
+
+void PCIe::Function::disableMsix() {
+  if (mMsixFd < 0)
+    return;
+  struct vfio_irq_set set = {.argsz = sizeof(set)};
+  set.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER;
+  set.index = VFIO_PCI_MSIX_IRQ_INDEX;
+  set.start = 0;
+  set.count = 0; // disable all
+  ioctl(mDeviceFd, VFIO_DEVICE_SET_IRQS, &set);
+  close(mMsixFd);
+  mMsixFd = -1;
+}
+
+uint64_t PCIe::Function::waitMsix(int timeout_us, bool spin) {
+  if (mMsixFd < 0)
+    return 0;
+  uint64_t n = 0;
+  if (spin) {
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+      if (read(mMsixFd, &n, sizeof(n)) == sizeof(n))
+        return n;
+      clock_gettime(CLOCK_MONOTONIC, &t);
+    } while ((t.tv_sec - t0.tv_sec) * 1000000L +
+                 (t.tv_nsec - t0.tv_nsec) / 1000 <
+             timeout_us);
+    return 0;
+  }
+  struct pollfd pfd = {mMsixFd, POLLIN, 0};
+  int timeout_ms = (timeout_us + 999) / 1000;
+  if (poll(&pfd, 1, timeout_ms) == 1 &&
+      read(mMsixFd, &n, sizeof(n)) == sizeof(n))
+    return n;
+  return 0;
+}
+
+void PCIe::Function::drainMsix() {
+  uint64_t n;
+  while (mMsixFd >= 0 && read(mMsixFd, &n, sizeof(n)) == sizeof(n)) {
+  }
+}
 
 void *PCIe::Function::createDmaArea(uint64_t size, uint64_t iova) {
   uint64_t page_size = sysconf(_SC_PAGESIZE);
@@ -103,10 +183,14 @@ void PCIe::BaseAddressRegister::map() {
   struct vfio_region_info reg = {.argsz = sizeof(reg)};
   reg.index = mIndex;
   ioctl(mFunc.mDeviceFd, VFIO_DEVICE_GET_REGION_INFO, &reg);
-  mBase = reinterpret_cast<uint8_t *>(mmap(NULL, reg.size,
-                                           PROT_READ | PROT_WRITE, MAP_SHARED,
-                                           mFunc.mDeviceFd, reg.offset));
-  assert(mBase != nullptr);
+  void *p = mmap(NULL, reg.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                 mFunc.mDeviceFd, reg.offset);
+  if (p == MAP_FAILED) {
+    // e.g. a kernel that refuses to mmap the page holding the MSI-X table
+    perror("mmap BAR");
+    assert(p != MAP_FAILED);
+  }
+  mBase = reinterpret_cast<uint8_t *>(p);
 }
 
 void PCIe::BaseAddressRegister::write32(uint64_t offset, uint32_t value) {
@@ -286,9 +370,10 @@ uint64_t PCIe::SimBAR::read64(uint64_t offset) {
 }
 
 // Helper to suppress warn_unused_result - GCC 13+ ignores (void) cast
-#define IGNORE_RESULT(x)   \
-  do {                     \
-    if (x) { /* unused */ } \
+#define IGNORE_RESULT(x)                                                       \
+  do {                                                                         \
+    if (x) { /* unused */                                                      \
+    }                                                                          \
   } while (0)
 
 void PCIe::SimBAR::reset() {
@@ -332,6 +417,33 @@ void PCIe::SimBAR::shutdown() {
   IGNORE_RESULT(read(mSocketFd, &resp, sizeof(resp)));
 
   disconnect();
+}
+
+bool PCIe::SimBAR::irqWait(uint32_t timeout_cycles, uint32_t *data,
+                           uint64_t *cycle) {
+  if (!isConnected())
+    return false;
+
+  SimRequest req = {};
+  req.cmd = SIM_CMD_IRQ_WAIT;
+  req.offset = timeout_cycles;
+
+  if (write(mSocketFd, &req, sizeof(req)) != sizeof(req)) {
+    perror("SimBAR: irqWait send");
+    return false;
+  }
+  SimResponse resp;
+  if (read(mSocketFd, &resp, sizeof(resp)) != sizeof(resp)) {
+    perror("SimBAR: irqWait recv");
+    return false;
+  }
+  if (resp.status != SIM_OK)
+    return false;
+  if (data)
+    *data = resp.reserved;
+  if (cycle)
+    *cycle = resp.data;
+  return true;
 }
 
 bool PCIe::SimBAR::dmaMap(uint64_t iova, uint64_t size) {

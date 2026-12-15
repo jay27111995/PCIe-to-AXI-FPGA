@@ -219,18 +219,26 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
 
     if (type == 0x00 && (fmt == 0 || fmt == 1)) {
       // MRd - Memory Read
+      // 4DW: DW2 = addr[63:32], DW3 = addr[31:0]; 3DW: DW2 = addr[31:0]
       uint16_t req_id = (dw3_or_1 >> 16) & 0xFFFF;
       uint8_t tag = (dw3_or_1 >> 8) & 0xFF;
-      uint64_t addr = (fmt & 1) ? ((uint64_t)dw2 << 32) | dw1 : dw1;
-      snprintf(details, sizeof(details), "addr=0x%08lx tag=0x%02x req=%04x",
-               addr, tag, req_id);
+      uint8_t lbe = (dw3_or_1 >> 4) & 0xF, fbe = dw3_or_1 & 0xF;
+      uint64_t addr = (fmt & 1) ? ((uint64_t)dw2 << 32) | dw1 : dw2;
+      snprintf(details, sizeof(details),
+               "addr=0x%08lx tag=0x%02x req=%04x be=%x/%x%s",
+               (uint64_t)(addr & ~3ULL), tag, req_id, fbe, lbe,
+               ((addr >> 20) == 0xFEE) ? " (MSI)" : "");
     } else if (type == 0x00 && (fmt == 2 || fmt == 3)) {
       // MWr - Memory Write
+      // 4DW: DW2 = addr[63:32], DW3 = addr[31:0]; 3DW: DW2 = addr[31:0]
       uint16_t req_id = (dw3_or_1 >> 16) & 0xFFFF;
       uint8_t tag = (dw3_or_1 >> 8) & 0xFF;
-      uint64_t addr = (fmt & 1) ? ((uint64_t)dw2 << 32) | dw1 : dw1;
-      snprintf(details, sizeof(details), "addr=0x%08lx tag=0x%02x req=%04x",
-               addr, tag, req_id);
+      uint8_t lbe = (dw3_or_1 >> 4) & 0xF, fbe = dw3_or_1 & 0xF;
+      uint64_t addr = (fmt & 1) ? ((uint64_t)dw2 << 32) | dw1 : dw2;
+      snprintf(details, sizeof(details),
+               "addr=0x%08lx tag=0x%02x req=%04x be=%x/%x%s",
+               (uint64_t)(addr & ~3ULL), tag, req_id, fbe, lbe,
+               ((addr >> 20) == 0xFEE) ? " (MSI)" : "");
     } else if (type == 0x0A) {
       // CplD - Completion with Data
       // DW1: completer_id[31:16], status[15:13], bcm[12], byte_count[11:0]
@@ -819,6 +827,29 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
 }
 
 //=============================================================================
+// MSI-X Table / PBA (BAR0 0x8000 / 0x8800)
+// Read-only view: on hardware the table is owned by the kernel (vfio-pci
+// programs it when a tool enables MSI-X), so this never writes it.
+//=============================================================================
+#define MSIX_TABLE 0x8000
+#define MSIX_PBA 0x8800
+#define MSIX_NUM_VEC 4
+
+void msix_dump(PCIe::BAR &bar) {
+  printf("=== MSI-X Table (BAR0 0x%04x) ===\n", MSIX_TABLE);
+  printf("  vec | address            | data       | ctrl\n");
+  for (int v = 0; v < MSIX_NUM_VEC; v++) {
+    uint64_t addr = bar.read64(MSIX_TABLE + v * 16);
+    uint64_t qw1 = bar.read64(MSIX_TABLE + v * 16 + 8);
+    uint32_t data = qw1 & 0xFFFFFFFF;
+    uint32_t ctrl = qw1 >> 32;
+    printf("  %3d | 0x%016lx | 0x%08x | 0x%x %s\n", v, addr, data, ctrl,
+           (ctrl & 1) ? "(masked)" : "(unmasked)");
+  }
+  printf("  PBA (0x%04x): 0x%lx\n", MSIX_PBA, bar.read64(MSIX_PBA));
+}
+
+//=============================================================================
 // Usage
 //=============================================================================
 void usage(const char *prog) {
@@ -835,6 +866,8 @@ void usage(const char *prog) {
   printf("  last         Show last RX/TX TLPs\n");
   printf("  test         Run self-test\n");
   printf("  test_rw      Trace a BAR write+read\n");
+  printf("  latency      Measure BAR read latency\n");
+  printf("  msix         Show MSI-X table and pending bits (read-only)\n");
   printf("\nExample: %s 0000:b1:00.0 test\n", prog);
 }
 
@@ -908,6 +941,8 @@ int main(int argc, char *argv[]) {
     test_rw(bar);
   } else if (strcmp(cmd, "latency") == 0) {
     measure_latency(bar);
+  } else if (strcmp(cmd, "msix") == 0) {
+    msix_dump(bar);
   } else {
     printf("Unknown command: %s\n", cmd);
     usage(argv[0]);

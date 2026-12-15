@@ -23,6 +23,10 @@ enum SimCmd : uint32_t {
   SIM_CMD_DMA_UNMAP = 9, // Unmap DMA memory region
   SIM_CMD_DMA_READ = 10, // Read from simulated host memory (for verification)
   SIM_CMD_DMA_WRITE = 11, // Write to simulated host memory (for setup)
+  SIM_CMD_IRQ_WAIT = 12,  // Wait for an MSI/MSI-X message (MWr to 0xFEExxxxx)
+                          //   req.offset = timeout in cycles (0 = 1 ms)
+                          //   resp.data = cycle the message reached the host
+                          //   resp.reserved = message data
 };
 
 // Status codes

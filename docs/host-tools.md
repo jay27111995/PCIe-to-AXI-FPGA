@@ -33,6 +33,7 @@ The primary debugging tool with sniffer control and trace display.
 | `last`    | Show last RX/TX TLP headers              |
 | `test`    | Self-test with trace capture             |
 | `latency` | Measure read/write latencies             |
+| `msix`    | Show MSI-X table and PBA (read-only)     |
 
 ### Examples
 
@@ -78,20 +79,31 @@ Tests DMA transfers between host memory and FPGA.
 ### Usage
 
 ```bash
-sudo ./dma_test <device> <direction> <size>
+sudo ./dma_test <device> <command> [size] [iterations]
 ```
 
-| Parameter   | Values       | Description              |
-|-------------|--------------|--------------------------|
-| direction   | `h2c`, `c2h` | Host-to-card or card-to-host |
-| size        | bytes        | Transfer size            |
+| Command               | Description                                       |
+|-----------------------|---------------------------------------------------|
+| `h2c`, `c2h`, `all`   | Polled transfer (done bit), data verified         |
+| `h2c_irq`, `c2h_irq`  | Transfer completed by MSI-X vector 0, timed       |
+| `irq`                 | Both directions with MSI-X                        |
+| `latency`             | Host memory read latency from the PCIe sniffer    |
+| `regs`                | DMA register access only                          |
+
+The `*_irq` commands time from the start write to the MSI-X arriving at the
+tool (busy-polled eventfd), report min/avg/max over the iterations, and check
+that C2H data is already in host memory when the interrupt arrives, that the
+done bit is set, and that no extra message is sent. On hardware vfio-pci
+programs the MSI-X table; this needs a v3 bitstream (MSI-X capability).
 
 ### Examples
 
 ```bash
 sudo ./dma_test 0000:b1:00.0 h2c 64    # Host to FPGA
 sudo ./dma_test 0000:b1:00.0 c2h 256   # FPGA to host
+sudo ./dma_test 0000:b1:00.0 irq 4096 100  # MSI-X completion, 100 runs
 ./dma_test sim h2c 64                   # Simulation
+./dma_test sim irq 256 5                # Simulation, MSI-X
 ```
 
 ## bw_test - Bandwidth Measurement

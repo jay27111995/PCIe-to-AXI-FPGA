@@ -11,6 +11,7 @@ verilator --cc --exe --build --trace --top-module top \
     ../rtl/axi_ram.sv \
     ../rtl/dma_engine.sv \
     ../rtl/pcie_axi_bridge.sv \
+    ../rtl/msix_table.sv \
     ../rtl/top.sv \
     tb_rtile.cpp \
     -o tb_rtile

@@ -18,6 +18,7 @@ verilator --cc --exe -Wall -Wno-fatal --top-module axi_bridge_hw \
     ../rtl/pcie_axi_bridge.sv \
     ../rtl/pcie_sniffer.sv \
     ../rtl/axi_sniffer.sv \
+    ../rtl/msix_table.sv \
     ../rtl/top.sv \
     ../rtl/rx_seg_fifo.sv \
     ../rtl/tx_rl_adapter.sv \

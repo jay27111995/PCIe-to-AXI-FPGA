@@ -31,10 +31,23 @@ public:
   ~Function();
   void *createDmaArea(uint64_t size, uint64_t iova);
 
+  // MSI-X vector 0 via vfio-pci. The kernel programs the device's MSI-X
+  // table and signals an eventfd per message. Returns false if the device
+  // has no MSI-X capability (e.g. a pre-v3 bitstream).
+  bool enableMsix();
+  void disableMsix();
+  // Wait for the next message. spin=true busy-polls the eventfd (lowest
+  // latency, measures delivery rather than scheduler wake-up). Returns the
+  // number of messages signalled since the last wait (0 on timeout).
+  uint64_t waitMsix(int timeout_us, bool spin = true);
+  // Discard messages already signalled
+  void drainMsix();
+
   std::array<std::optional<BaseAddressRegister>, 6> BARs;
   int mDeviceFd = 0;
   int mContainerFd = 0;
   int mGroupFd = 0;
+  int mMsixFd = -1;
 
 private:
   void findIommuGroup();
@@ -63,6 +76,10 @@ public:
   void reset();
   uint64_t getStatus(); // Returns cycle count
   void shutdown();      // Tell server to exit
+
+  // Wait for an MSI/MSI-X message (MWr to 0xFEExxxxx). Returns false on
+  // timeout. cycle = simulation cycle the message reached the host.
+  bool irqWait(uint32_t timeout_cycles, uint32_t *data, uint64_t *cycle);
 
   // DMA memory simulation
   bool dmaMap(uint64_t iova, uint64_t size);

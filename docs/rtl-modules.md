@@ -26,6 +26,8 @@ Instantiates all modules and implements address decoding.
 | 0x2000 - 0x3FFF | PCIe Sniffer       |
 | 0x4000 - 0x5FFF | AXI Slave Sniffer  |
 | 0x6000 - 0x7FFF | AXI Master Sniffer |
+| 0x8000 - 0x8FFF | MSI-X Table / PBA  |
+| 0x9000 - 0xFFFF | Unmapped (reads 0) |
 
 **Global Timestamp:**
 - 32-bit counter, increments every clock cycle
@@ -38,8 +40,39 @@ Converts PCIe TLPs to/from AXI transactions.
 **Features:**
 - TLP header parsing (MRd, MWr, CplD)
 - Multi-CplD generation for large reads (up to 4KB, split into 32-byte chunks)
+- CplD Length / Byte Count / Lower Address per request (1-DW `readl` gets a
+  1-DW CplD; each CplD's Lower Address = its first byte)
+- 1-DW writes/reads at offset +4 use the upper half of the 64-bit AXI word
+  (`wdata[63:32]`, `wstrb[7:4]`)
 - Auto Completer ID capture from first enumeration TLP
 - Multi-beat AXI burst support
+- MSI-X message: 1-DW MWr, Last BE = 0, 3DW header below 4 GB
+
+**Known limitation:** CplDs are at most 32 bytes, so a read > 32 bytes is split
+at 32-byte boundaries, not at the 64-byte Read Completion Boundary. The
+co-simulation flags this as an RCB violation. CPU loads up to 32 bytes
+(including AVX2) are not affected.
+
+## msix_table.sv - MSI-X Table and PBA
+
+MSI-X Table + Pending Bit Array per PCIe Base Spec 6.8.2, 4 vectors.
+
+| Offset (from 0x8000) | Content                                      |
+|----------------------|----------------------------------------------|
+| 0x000 + 16*n         | DW0 Message Address, DW1 Upper Address       |
+| 0x008 + 16*n         | DW2 Message Data, DW3 Vector Control [0]=Mask |
+| 0x800                | PBA, bit n = vector n pending (read-only)    |
+
+- Reset: every vector masked, address/data 0.
+- Vector 0 = DMA done (when `ctrl.irq_en` is set); vectors 1-3 reserved.
+- A masked or unprogrammed (address 0) vector keeps its pending bit and fires
+  once it becomes sendable; requests while pending coalesce.
+- MSI-X Enable / Function Mask (config space) are not observed: the R-Tile
+  configuration output interface is not enabled in this IP configuration.
+  Linux masks every vector before disabling MSI-X, so this is safe with
+  vfio-pci.
+- Must match the R-Tile IP: `core16_pf0_pci_msix_table_size_hwtcl = 3`
+  (4 vectors), BIR 0, table offset 0x8000, PBA offset 0x8800.
 
 ## dma_engine.sv - DMA Controller
 

@@ -6,6 +6,7 @@ Intel R-Tile PCIe Gen5 x16 to AXI bridge with DMA engine and debug sniffers for 
 
 - **PCIe Gen5 x16** via Intel R-Tile hard IP
 - **Bidirectional DMA** between host memory and FPGA local RAM
+- **MSI-X interrupt** on DMA completion (4-vector table, vector 0 = DMA done)
 - **Variable-length BAR reads** up to 4KB with automatic multi-CplD splitting
 - **Three debug sniffers** with shared timestamp for trace correlation
 - **Co-simulation framework** for RTL verification with host tools
@@ -15,7 +16,7 @@ Intel R-Tile PCIe Gen5 x16 to AXI bridge with DMA engine and debug sniffers for 
 ### Simulation
 
 ```bash
-cd tb && ./run.sh           # Run all 13 integration tests
+cd tb && ./run.sh           # Run all 18 integration tests
 cd tb && ./run_tests.sh     # Run regression + benchmarks
 ```
 
@@ -63,14 +64,16 @@ sudo ./dma_test 0000:b1:00.0 h2c 64
 | 0x2000-0x3FFF | PCIe Sniffer      | 128-entry TLP trace              |
 | 0x4000-0x5FFF | AXI Slave Sniffer | 128-entry BAR access trace       |
 | 0x6000-0x7FFF | AXI Master Sniffer| 256-entry DMA trace              |
+| 0x8000-0x8FFF | MSI-X             | Table (0x8000) + PBA (0x8800)    |
 
 ## Test Status
 
 | Test Suite | Result |
 |------------|--------|
-| Integration tests | 13/13 PASS |
+| Integration tests | 18/18 PASS |
 | DMA burst tests | 13/13 PASS |
 | Regression tests | 7/7 PASS |
+| MSI-X table unit tests | 9/9 PASS |
 
 See [Performance](docs/performance.md) for detailed measurements and benchmarks.
 

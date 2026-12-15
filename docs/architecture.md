@@ -53,6 +53,10 @@ flowchart LR
 | 0x2000 - 0x3FFF | PCIe Sniffer      | 128-entry TLP trace              |
 | 0x4000 - 0x5FFF | AXI Slave Sniffer | 128-entry BAR access trace       |
 | 0x6000 - 0x7FFF | AXI Master Sniffer| 256-entry DMA trace              |
+| 0x8000 - 0x8FFF | MSI-X             | Table 0x8000 (4 x 16 B), PBA 0x8800 |
+| 0x9000 - 0xFFFF | Unmapped          | Reads 0, writes ignored          |
+
+Decode uses address bits [15:12]; the 4 MB BAR repeats every 64 KB.
 
 ## Key Specs
 
@@ -76,3 +80,6 @@ flowchart LR
 2. Host writes start command
 3. DMA engine issues MRd/MWr to host memory via bridge
 4. DMA sets completion status when done
+5. If `ctrl.irq_en` is set, MSI-X vector 0 is sent after the last data TLP
+   (posted ordering: for C2H the data is in host memory when the interrupt
+   arrives)

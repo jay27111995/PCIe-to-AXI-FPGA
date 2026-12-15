@@ -17,6 +17,20 @@ struct PendingCpl {
 };
 std::vector<PendingCpl> pending_cpls;
 
+// Every posted write (MWr) the DUT sends, in TX order
+struct MwrLog {
+  int cycle;
+  bool hdr4dw;
+  uint64_t addr;
+  uint16_t len_dw;
+  uint8_t fbe, lbe;
+  uint32_t dw0;
+};
+std::vector<MwrLog> mwr_log;
+
+// x86 MSI window: MWr to 0xFEExxxxx is an interrupt message, not memory
+static bool is_msi_addr(uint64_t a) { return (a >> 20) == 0xFEE; }
+
 void tick() {
   // HIP side of the RX credit init handshake: ack init (R-Tile protocol)
   dut->rx_hcrdt_init_ack = dut->rx_hcrdt_init;
@@ -49,11 +63,17 @@ void tick() {
         cpl.data[i] = host_mem[addr + i * 8];
       }
       pending_cpls.push_back(cpl);
-    } else if (fmt == 0b011 && type == 0b00000) { // MWr64 (variable length)
-      uint64_t addr =
-          ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
-      // Write multiple QWs from tx_st_data
-      for (int i = 0; i < num_qws && i < 4; i++) {
+    } else if ((fmt == 0b011 || fmt == 0b010) && type == 0b00000) {
+      // MWr, 4DW (64-bit address) or 3DW (32-bit address) header
+      uint64_t addr = (fmt == 0b011) ? (((uint64_t)dut->tx_st_hdr[1] << 32) |
+                                        (dut->tx_st_hdr[0] & ~3ULL))
+                                     : (uint64_t)(dut->tx_st_hdr[1] & ~3u);
+      uint32_t dw1 = dut->tx_st_hdr[2];
+      mwr_log.push_back({cycle, fmt == 0b011, addr, length_dw,
+                         (uint8_t)(dw1 & 0xF), (uint8_t)((dw1 >> 4) & 0xF),
+                         dut->tx_st_data[0]});
+      // Write multiple QWs from tx_st_data (interrupts are only logged)
+      for (int i = 0; i < num_qws && i < 4 && !is_msi_addr(addr); i++) {
         uint64_t data = ((uint64_t)dut->tx_st_data[i * 2 + 1] << 32) |
                         dut->tx_st_data[i * 2];
         host_mem[addr + i * 8] = data;
@@ -226,6 +246,120 @@ bool wait_cpld_multi(uint8_t exp_tag, uint64_t *out_data, int num_qw,
   }
   printf("    Timeout waiting for multi-DW CplD (tag=0x%02x)\n", exp_tag);
   return false;
+}
+
+// 1-DW MWr exactly as a CPU writel() produces it: Length=1, First BE=F,
+// Last BE=0, payload in data DW0 regardless of address bit 2.
+void send_mwr32(uint32_t addr, uint32_t data) {
+  while (!dut->rx_st_ready)
+    tick();
+  dut->rx_st_hdr[3] = (0b011 << 29) | (0b00000 << 24) | 1;
+  dut->rx_st_hdr[2] = (0x0200 << 16) | 0x0F; // LBE=0, FBE=F
+  dut->rx_st_hdr[1] = 0;
+  dut->rx_st_hdr[0] = addr & ~3;
+  for (int i = 0; i < 8; i++)
+    dut->rx_st_data[i] = 0;
+  dut->rx_st_data[0] = data;
+  dut->rx_st_sop = 1;
+  dut->rx_st_eop = 1;
+  dut->rx_st_hvalid = 1;
+  dut->rx_st_dvalid = 1;
+  dut->rx_st_bar = 0;
+  tick();
+  dut->rx_st_sop = 0;
+  dut->rx_st_eop = 0;
+  dut->rx_st_hvalid = 0;
+  dut->rx_st_dvalid = 0;
+}
+
+// 1-DW MRd as a CPU readl() produces it: Length=1, First BE=F, Last BE=0
+void send_mrd32(uint32_t addr, uint8_t tag) {
+  while (!dut->rx_st_ready)
+    tick();
+  dut->rx_st_hdr[3] = (0b001 << 29) | (0b00000 << 24) | 1;
+  dut->rx_st_hdr[2] = (0x0200 << 16) | (tag << 8) | 0x0F;
+  dut->rx_st_hdr[1] = 0;
+  dut->rx_st_hdr[0] = addr & ~3;
+  dut->rx_st_sop = 1;
+  dut->rx_st_eop = 1;
+  dut->rx_st_hvalid = 1;
+  dut->rx_st_dvalid = 0;
+  dut->rx_st_bar = 0;
+  tick();
+  dut->rx_st_sop = 0;
+  dut->rx_st_eop = 0;
+  dut->rx_st_hvalid = 0;
+  dut->rx_st_dvalid = 0;
+}
+
+// Completion header fields as the root complex checks them
+struct CplInfo {
+  uint8_t tag;
+  uint16_t len_dw;
+  uint16_t byte_count;
+  uint8_t lower_addr;
+  uint32_t dw[8];
+};
+
+bool wait_cpl_info(uint8_t exp_tag, CplInfo &ci, int timeout = 60) {
+  for (int i = 0; i < timeout; i++) {
+    tick();
+    if (dut->tx_st_hvalid && dut->tx_st_sop) {
+      uint32_t dw0 = dut->tx_st_hdr[3];
+      if (((dw0 >> 29) & 7) == 0b010 && ((dw0 >> 24) & 0x1F) == 0b01010) {
+        ci.tag = (dut->tx_st_hdr[1] >> 8) & 0xFF;
+        ci.len_dw = dw0 & 0x3FF;
+        ci.byte_count = dut->tx_st_hdr[2] & 0xFFF;
+        ci.lower_addr = dut->tx_st_hdr[1] & 0x7F;
+        for (int d = 0; d < 8; d++)
+          ci.dw[d] = dut->tx_st_data[d];
+        return ci.tag == exp_tag;
+      }
+    }
+  }
+  return false;
+}
+
+// Read one DW with a 1-DW MRd; checks the CplD is exactly 1 DW
+bool read_dw(uint32_t addr, uint8_t tag, uint32_t &val) {
+  CplInfo ci;
+  send_mrd32(addr, tag);
+  if (!wait_cpl_info(tag, ci))
+    return false;
+  val = ci.dw[0];
+  return ci.len_dw == 1 && ci.byte_count == 4 && ci.lower_addr == (addr & 0x7F);
+}
+
+// Index of the first logged MSI message at or after 'from', -1 if none
+int find_msi(size_t from) {
+  for (size_t i = from; i < mwr_log.size(); i++)
+    if (is_msi_addr(mwr_log[i].addr))
+      return (int)i;
+  return -1;
+}
+
+// Program MSI-X table entry v the way Linux does: 32-bit writel() per DW
+void msix_program(int v, uint64_t addr, uint32_t data, bool masked) {
+  uint32_t e = 0x8000 + v * 16;
+  send_mwr32(e + 0x0, (uint32_t)addr);
+  send_mwr32(e + 0x4, (uint32_t)(addr >> 32));
+  send_mwr32(e + 0x8, data);
+  send_mwr32(e + 0xC, masked ? 1 : 0);
+  for (int i = 0; i < 10; i++)
+    tick();
+}
+
+void dma_start(uint64_t host, uint32_t local, uint32_t len, uint32_t ctrl) {
+  send_mwr(0x0010, host);
+  for (int i = 0; i < 5; i++)
+    tick();
+  send_mwr(0x0018, local);
+  for (int i = 0; i < 5; i++)
+    tick();
+  send_mwr(0x0020, len);
+  for (int i = 0; i < 5; i++)
+    tick();
+  send_mwr(0x0000, ctrl);
 }
 
 int main(int argc, char **argv) {
@@ -540,31 +674,71 @@ int main(int argc, char **argv) {
     fail++;
   }
 
-  // Test 10: MSI-X interrupt
-  // When DMA completes with irq_en=1, should see MWr to MSI-X address
-  // (0xFEE00000)
+  // Test 10: MSI-X interrupt on C2H DMA completion
+  // Vector 0 is programmed like Linux does (32-bit writes), then a C2H DMA
+  // with irq_en must produce one spec-correct MSI-X MWr AFTER all data MWrs.
   printf("Test 10: DMA with MSI-X interrupt\n");
-  host_mem.erase(0xFEE00000); // Clear any previous MSI-X
-  host_mem[0xA0000000] = 0x1234567890ABCDEF;
-  send_mwr(0x0010, 0xA0000000); // host_addr
-  for (int i = 0; i < 5; i++)
-    tick();
-  send_mwr(0x0018, 0x1300); // local_addr
-  for (int i = 0; i < 5; i++)
-    tick();
-  send_mwr(0x0020, 8); // length
-  for (int i = 0; i < 5; i++)
-    tick();
-  send_mwr(0x0000, 0x5); // start H2C + irq_en (bit 0 + bit 2)
-  for (int i = 0; i < 150; i++)
-    tick();
-  // Check if MSI-X was received (MWr to 0xFEE00000)
-  if (host_mem.count(0xFEE00000)) {
-    printf("  [OK] PASS (MSI-X data=0x%lx)\n", host_mem[0xFEE00000]);
-    pass++;
-  } else {
-    printf("  [X] FAIL (no MSI-X received)\n");
-    fail++;
+  {
+    bool ok = true;
+    // Reset state of the table: vector masked, address/data 0
+    uint32_t v = 0xFFFFFFFF;
+    ok &= read_dw(0x800C, 0x50, v) && v == 1;
+    msix_program(0, 0xFEE01000, 0x42, false);
+    uint32_t lo = 0, hi = 1, dat = 0, ctl = 1;
+    ok &= read_dw(0x8000, 0x51, lo) && lo == 0xFEE01000;
+    ok &= read_dw(0x8004, 0x52, hi) && hi == 0;
+    ok &= read_dw(0x8008, 0x53, dat) && dat == 0x42;
+    ok &= read_dw(0x800C, 0x54, ctl) && ctl == 0;
+    printf("    table[0]: addr=0x%08x_%08x data=0x%x ctrl=0x%x\n", hi, lo, dat,
+           ctl);
+
+    for (int q = 0; q < 4; q++) {
+      send_mwr(0x1300 + q * 8, 0x5151000000000000ULL | q);
+      for (int i = 0; i < 5; i++)
+        tick();
+    }
+    size_t log0 = mwr_log.size();
+    dma_start(0xA0000000, 0x1300, 32, 0x7); // start + C2H + irq_en
+    for (int i = 0; i < 300 && find_msi(log0) < 0; i++)
+      tick();
+    int m = find_msi(log0);
+    if (m < 0) {
+      printf("    no MSI-X message\n");
+      ok = false;
+    } else {
+      const MwrLog &e = mwr_log[m];
+      printf("    MSI-X: %s addr=0x%lx len=%u FBE=0x%x LBE=0x%x data=0x%x\n",
+             e.hdr4dw ? "4DW" : "3DW", e.addr, e.len_dw, e.fbe, e.lbe, e.dw0);
+      ok &= !e.hdr4dw && e.addr == 0xFEE01000 && e.len_dw == 1 &&
+            e.fbe == 0xF && e.lbe == 0 && e.dw0 == 0x42;
+      // Ordering: every data MWr of this DMA was sent before the message
+      int data_mwrs = 0;
+      for (size_t i = log0; i < mwr_log.size(); i++) {
+        if (!is_msi_addr(mwr_log[i].addr)) {
+          data_mwrs++;
+          if ((int)i > m) {
+            printf("    data MWr after MSI-X!\n");
+            ok = false;
+          }
+        }
+      }
+      printf("    %d data MWr(s) before the interrupt\n", data_mwrs);
+      ok &= data_mwrs > 0;
+      // Data must have landed (posted ordering)
+      for (int q = 0; q < 4; q++)
+        ok &= host_mem[0xA0000000 + q * 8] == (0x5151000000000000ULL | q);
+      // Exactly one message
+      for (int i = 0; i < 50; i++)
+        tick();
+      ok &= find_msi(m + 1) < 0;
+    }
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
   }
 
   // Test 11: PCIe Sniffer control write (clear/start/stop)
@@ -762,6 +936,158 @@ test13:
   } else {
     printf("  [X] FAIL (no entry_count response)\n");
     fail++;
+  }
+
+  // Test 14: 32-bit BAR access (CPU writel/readl)
+  // 1-DW requests must hit the right DW of the 64-bit word, and the CplD for
+  // a 1-DW read must have Length=1, Byte Count=4, Lower Address = offset.
+  printf("Test 14: 32-bit BAR access (1-DW MWr/MRd)\n");
+  {
+    bool ok = true;
+    send_mwr(0x1500, 0x1111111122222222ULL);
+    for (int i = 0; i < 10; i++)
+      tick();
+    send_mwr32(0x1504, 0xAAAAAAAA); // upper DW only
+    for (int i = 0; i < 10; i++)
+      tick();
+    send_mwr32(0x1500, 0xBBBBBBBB); // lower DW only
+    for (int i = 0; i < 10; i++)
+      tick();
+    send_mrd(0x1500, 0x60);
+    uint64_t q = 0;
+    ok &= wait_cpld_any(0x60, &q) && q == 0xAAAAAAAABBBBBBBBULL;
+    uint32_t lo = 0, hi = 0;
+    ok &= read_dw(0x1500, 0x61, lo) && lo == 0xBBBBBBBB;
+    ok &= read_dw(0x1504, 0x62, hi) && hi == 0xAAAAAAAA;
+    printf("    QW=0x%016lx DW0=0x%08x DW1=0x%08x\n", q, lo, hi);
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
+  }
+
+  // Test 15: Completion header fields for multi-CplD and odd-length reads
+  printf("Test 15: CplD Length/Byte Count/Lower Address\n");
+  {
+    bool ok = true;
+    CplInfo a, b, c;
+    // 64 B read at 0x1000 -> 2 CplDs: (8 DW, BC 64, LA 0x00), (8, 32, 0x20)
+    send_mrd(0x1000, 0x63, 16);
+    ok &= wait_cpl_info(0x63, a) && a.len_dw == 8 && a.byte_count == 64 &&
+          a.lower_addr == 0x00;
+    ok &= wait_cpl_info(0x63, b) && b.len_dw == 8 && b.byte_count == 32 &&
+          b.lower_addr == 0x20;
+    printf("    64B: [len=%u bc=%u la=0x%02x] [len=%u bc=%u la=0x%02x]\n",
+           a.len_dw, a.byte_count, a.lower_addr, b.len_dw, b.byte_count,
+           b.lower_addr);
+    // 3 DW read -> one CplD of exactly 3 DW
+    send_mrd(0x1500, 0x64, 3);
+    ok &= wait_cpl_info(0x64, c) && c.len_dw == 3 && c.byte_count == 12;
+    printf("    3DW: [len=%u bc=%u]\n", c.len_dw, c.byte_count);
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
+  }
+
+  // Test 16: Masked vector -> pending bit; unmask -> message, pending clear
+  printf("Test 16: MSI-X mask and Pending Bit Array\n");
+  {
+    bool ok = true;
+    msix_program(0, 0xFEE02000, 0x77, true);
+    host_mem[0xB0000000] = 0x1234;
+    size_t log0 = mwr_log.size();
+    dma_start(0xB0000000, 0x1600, 8, 0x5); // H2C + irq_en
+    for (int i = 0; i < 300; i++)
+      tick();
+    ok &= find_msi(log0) < 0;
+    uint32_t pba = 0;
+    ok &= read_dw(0x8800, 0x65, pba) && pba == 1;
+    printf("    masked: msi=%s PBA=0x%x\n",
+           find_msi(log0) < 0 ? "none" : "SENT", pba);
+    send_mwr32(0x800C, 0); // unmask
+    for (int i = 0; i < 50 && find_msi(log0) < 0; i++)
+      tick();
+    int m = find_msi(log0);
+    ok &= m >= 0 && mwr_log[m].dw0 == 0x77 && mwr_log[m].addr == 0xFEE02000;
+    ok &= read_dw(0x8800, 0x66, pba) && pba == 0;
+    printf("    unmasked: msi=%s PBA=0x%x\n", m >= 0 ? "sent" : "none", pba);
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
+  }
+
+  // Test 17: irq_en=0 -> no message; 64-bit message address -> 4DW header
+  printf("Test 17: irq_en gating and 64-bit MSI-X address\n");
+  {
+    bool ok = true;
+    msix_program(0, 0x00000001FEE03000ULL, 0x99, false);
+    size_t log0 = mwr_log.size();
+    dma_start(0xB0000000, 0x1600, 8, 0x1); // H2C, irq_en=0
+    for (int i = 0; i < 300; i++)
+      tick();
+    bool none = true;
+    for (size_t i = log0; i < mwr_log.size(); i++)
+      none &= mwr_log[i].dw0 != 0x99;
+    ok &= none;
+    dma_start(0xB0000000, 0x1600, 8, 0x5); // H2C + irq_en
+    const MwrLog *e = nullptr;
+    for (int i = 0; i < 300 && !e; i++) {
+      tick();
+      for (size_t j = log0; j < mwr_log.size(); j++)
+        if (mwr_log[j].addr == 0x00000001FEE03000ULL)
+          e = &mwr_log[j];
+    }
+    ok &= e && e->hdr4dw && e->len_dw == 1 && e->fbe == 0xF && e->lbe == 0 &&
+          e->dw0 == 0x99;
+    printf("    irq_en=0: %s; 64-bit: %s\n", none ? "no msg" : "MSG SENT",
+           e ? (e->hdr4dw ? "4DW ok" : "3DW (wrong)") : "none");
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
+  }
+
+  // Test 18: Address decode - 0x8000 no longer aliases DMA, unmapped reads 0
+  printf("Test 18: Address decode (MSI-X region, unmapped space)\n");
+  {
+    bool ok = true;
+    send_mwr(0x0010, 0x1122334455667788ULL); // DMA host_addr
+    for (int i = 0; i < 10; i++)
+      tick();
+    send_mwr(0x8010, 0xFFFFFFFF00000000ULL); // table[1] addr, not DMA
+    for (int i = 0; i < 10; i++)
+      tick();
+    send_mwr(0x9000, 0xDEADDEADDEADDEADULL); // unmapped: ignored
+    for (int i = 0; i < 10; i++)
+      tick();
+    uint64_t q = 0;
+    send_mrd(0x0010, 0x67);
+    ok &= wait_cpld_any(0x67, &q) && q == 0x1122334455667788ULL;
+    send_mrd(0x9000, 0x68);
+    ok &= wait_cpld_any(0x68, &q) && q == 0;
+    send_mrd(0xF008, 0x69);
+    ok &= wait_cpld_any(0x69, &q) && q == 0;
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
   }
 
 done:

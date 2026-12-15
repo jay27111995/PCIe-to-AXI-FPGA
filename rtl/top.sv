@@ -4,16 +4,20 @@
 // Memory map (BAR0):
 //   0x0000-0x0FFF: DMA engine registers
 //   0x1000-0x1FFF: Local RAM (4KB)
-//   0x2000-0x2FFF: PCIe Sniffer (32-entry TLP trace, 64-bit direct access)
-//   0x3000-0x37FF: AXI Slave Sniffer (64-entry, BAR access)
-//   0x3800-0x3FFF: AXI Master Sniffer (64-entry, DMA to host)
+//   0x2000-0x3FFF: PCIe Sniffer (128-entry TLP trace)
+//   0x4000-0x5FFF: AXI Slave Sniffer (128-entry, BAR access)
+//   0x6000-0x7FFF: AXI Master Sniffer (256-entry, DMA to host)
+//   0x8000-0x8FFF: MSI-X Table (0x8000) + PBA (0x8800)
+//   (decoded on address bits [15:12]; the 4 MB BAR aliases every 64 KB)
 //
 // All sniffers share a global timestamp for event correlation.
 // All sniffers use direct 64-bit AXI reads - no register decode complexity.
 //-----------------------------------------------------------------------------
 module top
   import rtile_pkg::*;
-(
+#(
+    parameter int MSIX_NUM_VEC = 4  // must match the R-Tile MSI-X Table Size
+) (
     input logic clk,
     input logic rst_n,
 
@@ -130,9 +134,10 @@ module top
 
   // MSI-X
   logic msix_valid_i, msix_ready_i;
-  logic [63:0] msix_addr_i;
-  logic [31:0] msix_data_i;
-  logic        dma_irq_req;
+  logic [            63:0] msix_addr_i;
+  logic [            31:0] msix_data_i;
+  logic                    dma_irq_req;
+  logic [MSIX_NUM_VEC-1:0] msix_pending;
 
   //=========================================================================
   // Local reset trees
@@ -276,24 +281,28 @@ module top
   end
 
   //=========================================================================
-  // Address Decode - New expanded memory map
+  // Address Decode
   // 0x0000-0x0FFF: DMA Engine
   // 0x1000-0x1FFF: Local RAM
   // 0x2000-0x3FFF: PCIe Sniffer (8KB, 128 entries)
   // 0x4000-0x5FFF: AXI Slave Sniffer (8KB, 128 entries)
   // 0x6000-0x7FFF: AXI Master Sniffer (8KB, 256 entries)
+  // 0x8000-0x8FFF: MSI-X Table + PBA (own 4KB page, as the spec recommends)
+  // 0x9000-0xFFFF: unmapped (reads 0, writes ignored)
   //=========================================================================
-  wire wr_to_dma = brg_awaddr[14:12] == 3'b000;  // 0x0xxx
-  wire wr_to_ram = brg_awaddr[14:12] == 3'b001;  // 0x1xxx
-  wire wr_to_pcie_snf = brg_awaddr[14:13] == 2'b01;  // 0x2xxx-0x3xxx
-  wire wr_to_axi_slv = brg_awaddr[14:13] == 2'b10;  // 0x4xxx-0x5xxx
-  wire wr_to_axi_mst = brg_awaddr[14:13] == 2'b11;  // 0x6xxx-0x7xxx
+  wire wr_to_dma = brg_awaddr[15:12] == 4'b0000;  // 0x0xxx
+  wire wr_to_ram = brg_awaddr[15:12] == 4'b0001;  // 0x1xxx
+  wire wr_to_pcie_snf = brg_awaddr[15:13] == 3'b001;  // 0x2xxx-0x3xxx
+  wire wr_to_axi_slv = brg_awaddr[15:13] == 3'b010;  // 0x4xxx-0x5xxx
+  wire wr_to_axi_mst = brg_awaddr[15:13] == 3'b011;  // 0x6xxx-0x7xxx
+  wire wr_to_msix = brg_awaddr[15:12] == 4'b1000;  // 0x8xxx
 
-  wire rd_to_dma = brg_araddr[14:12] == 3'b000;  // 0x0xxx
-  wire rd_to_ram = brg_araddr[14:12] == 3'b001;  // 0x1xxx
-  wire rd_to_pcie_snf = brg_araddr[14:13] == 2'b01;  // 0x2xxx-0x3xxx
-  wire rd_to_axi_slv = brg_araddr[14:13] == 2'b10;  // 0x4xxx-0x5xxx
-  wire rd_to_axi_mst = brg_araddr[14:13] == 2'b11;  // 0x6xxx-0x7xxx
+  wire rd_to_dma = brg_araddr[15:12] == 4'b0000;  // 0x0xxx
+  wire rd_to_ram = brg_araddr[15:12] == 4'b0001;  // 0x1xxx
+  wire rd_to_pcie_snf = brg_araddr[15:13] == 3'b001;  // 0x2xxx-0x3xxx
+  wire rd_to_axi_slv = brg_araddr[15:13] == 3'b010;  // 0x4xxx-0x5xxx
+  wire rd_to_axi_mst = brg_araddr[15:13] == 3'b011;  // 0x6xxx-0x7xxx
+  wire rd_to_msix = brg_araddr[15:12] == 4'b1000;  // 0x8xxx
 
   //=========================================================================
   // PCIe Sniffer - 0x2000-0x3FFF (128 entries)
@@ -480,41 +489,111 @@ module top
   assign ram_bar_rready = slv_rready;
 
   //=========================================================================
+  // MSI-X Table + PBA - 0x8000-0x8FFF
+  //=========================================================================
+  logic msix_awready, msix_wready, msix_bvalid;
+  logic msix_arready, msix_rvalid;
+  logic [63:0] msix_rdata;
+  logic [1:0] msix_bresp, msix_rresp;
+
+  // Unmapped space (0x9000-0xFFFF): accept and complete with zero data so
+  // a stray host access cannot stall the bridge.
+  wire unmapped_wr = !(wr_to_dma || wr_to_ram || wr_to_pcie_snf || wr_to_axi_slv ||
+                       wr_to_axi_mst || wr_to_msix);
+  wire unmapped_rd = !(rd_to_dma || rd_to_ram || rd_to_pcie_snf || rd_to_axi_slv ||
+                       rd_to_axi_mst || rd_to_msix);
+  logic unmapped_bvalid, unmapped_rvalid;
+
+  always_ff @(posedge clk or negedge rst_n_core) begin
+    if (!rst_n_core) begin
+      unmapped_bvalid <= 1'b0;
+      unmapped_rvalid <= 1'b0;
+    end else begin
+      if (brg_awvalid && brg_wvalid && unmapped_wr && !unmapped_bvalid) unmapped_bvalid <= 1'b1;
+      else if (unmapped_bvalid && brg_bready) unmapped_bvalid <= 1'b0;
+      if (brg_arvalid && unmapped_rd && !unmapped_rvalid) unmapped_rvalid <= 1'b1;
+      else if (unmapped_rvalid && slv_rready) unmapped_rvalid <= 1'b0;
+    end
+  end
+
+  msix_table #(
+      .NUM_VEC(MSIX_NUM_VEC)
+  ) u_msix (
+      .clk,
+      .rst_n(rst_n_core),
+      .s_axi_awaddr(brg_awaddr[11:0]),
+      .s_axi_awvalid(brg_awvalid && wr_to_msix),
+      .s_axi_awready(msix_awready),
+      .s_axi_wdata(brg_wdata),
+      .s_axi_wstrb(brg_wstrb),
+      .s_axi_wvalid(brg_wvalid && wr_to_msix),
+      .s_axi_wready(msix_wready),
+      .s_axi_bresp(msix_bresp),
+      .s_axi_bvalid(msix_bvalid),
+      .s_axi_bready(brg_bready),
+      .s_axi_araddr(brg_araddr[11:0]),
+      .s_axi_arvalid(brg_arvalid && rd_to_msix),
+      .s_axi_arready(msix_arready),
+      .s_axi_rdata(msix_rdata),
+      .s_axi_rresp(msix_rresp),
+      .s_axi_rvalid(msix_rvalid),
+      .s_axi_rready(slv_rready),
+      // Vector 0: DMA done (when ctrl.irq_en is set); 1-3 reserved
+      .irq(MSIX_NUM_VEC'(dma_irq_req)),
+      .msix_valid(msix_valid_i),
+      .msix_ready(msix_ready_i),
+      .msix_addr(msix_addr_i),
+      .msix_data(msix_data_i),
+      .pending(msix_pending)
+  );
+
+  //=========================================================================
   // Response mux - simple priority: DMA > RAM > PCIe snf > AXI slv > AXI mst
+  //                > MSI-X
   //=========================================================================
   assign brg_awready = wr_to_dma      ? dma_s_awready :
                          wr_to_ram      ? ram_bar_awready :
                          wr_to_pcie_snf ? pcie_snf_awready :
                          wr_to_axi_slv  ? axi_slv_awready :
-                         wr_to_axi_mst  ? axi_mst_awready : 1'b1;
+                         wr_to_axi_mst  ? axi_mst_awready :
+                         wr_to_msix     ? msix_awready : 1'b1;
 
   assign brg_wready  = wr_to_dma      ? dma_s_wready :
                          wr_to_ram      ? ram_bar_wready :
                          wr_to_pcie_snf ? pcie_snf_wready :
                          wr_to_axi_slv  ? axi_slv_wready :
-                         wr_to_axi_mst  ? axi_mst_wready : 1'b1;
+                         wr_to_axi_mst  ? axi_mst_wready :
+                         wr_to_msix     ? msix_wready : 1'b1;
 
-  assign brg_bvalid  = dma_s_bvalid | ram_bar_bvalid | pcie_snf_bvalid | axi_slv_bvalid | axi_mst_bvalid;
-  assign brg_bresp = dma_s_bvalid ? dma_s_bresp : (ram_bar_bvalid ? ram_bar_bresp : 2'b00);
+  assign brg_bvalid  = dma_s_bvalid | ram_bar_bvalid | pcie_snf_bvalid | axi_slv_bvalid | axi_mst_bvalid |
+                       msix_bvalid | unmapped_bvalid;
+  assign brg_bresp = dma_s_bvalid   ? dma_s_bresp :
+                     ram_bar_bvalid ? ram_bar_bresp :
+                     msix_bvalid    ? msix_bresp : 2'b00;
 
   assign brg_arready = rd_to_dma      ? dma_s_arready :
                          rd_to_ram      ? ram_bar_arready :
                          rd_to_pcie_snf ? pcie_snf_arready :
                          rd_to_axi_slv  ? axi_slv_arready :
-                         rd_to_axi_mst  ? axi_mst_arready : 1'b1;
+                         rd_to_axi_mst  ? axi_mst_arready :
+                         rd_to_msix     ? msix_arready : 1'b1;
 
   // Read-data return path is registered: the slaves sit far from the bridge
   // so a combinational mux -> bridge path does not close at 500 MHz.
   // One-entry register stage; slaves are only ready while it is empty.
-  wire         rsp_any_valid = dma_s_rvalid | ram_bar_rvalid | pcie_snf_rvalid | axi_slv_rvalid | axi_mst_rvalid;
+  wire         rsp_any_valid = dma_s_rvalid | ram_bar_rvalid | pcie_snf_rvalid | axi_slv_rvalid | axi_mst_rvalid |
+                               msix_rvalid | unmapped_rvalid;
 
   wire  [63:0] rsp_rdata_comb = dma_s_rvalid     ? dma_s_rdata :
                                 ram_bar_rvalid   ? ram_bar_rdata :
                                 pcie_snf_rvalid  ? pcie_snf_rdata :
                                 axi_slv_rvalid   ? axi_slv_rdata :
-                                axi_mst_rvalid   ? axi_mst_rdata : 64'hDEAD_BEEF;
+                                axi_mst_rvalid   ? axi_mst_rdata :
+                                msix_rvalid      ? msix_rdata : 64'h0;
 
-  wire [1:0] rsp_rresp_comb = dma_s_rvalid ? dma_s_rresp : (ram_bar_rvalid ? ram_bar_rresp : 2'b00);
+  wire [1:0] rsp_rresp_comb = dma_s_rvalid   ? dma_s_rresp :
+                              ram_bar_rvalid ? ram_bar_rresp :
+                              msix_rvalid    ? msix_rresp : 2'b00;
 
   always_ff @(posedge clk or negedge rst_n_core) begin
     if (!rst_n_core) begin
@@ -714,34 +793,6 @@ module top
       .s_axi_rvalid(ram_rvalid),
       .s_axi_rready(ram_rready)
   );
-
-  //=========================================================================
-  // MSI-X Generation
-  //=========================================================================
-  logic [63:0] msix_addr_reg;
-  logic [31:0] msix_data_reg;
-  logic        msix_pending;
-
-  always_ff @(posedge clk or negedge rst_n_core) begin
-    if (!rst_n_core) begin
-      msix_valid_i  <= 0;
-      msix_pending  <= 0;
-      msix_addr_reg <= 64'hFEE00000;
-      msix_data_reg <= 32'h0;
-    end else begin
-      if (dma_irq_req && !msix_pending) begin
-        msix_valid_i <= 1;
-        msix_pending <= 1;
-      end
-      if (msix_valid_i && msix_ready_i) begin
-        msix_valid_i <= 0;
-        msix_pending <= 0;
-      end
-    end
-  end
-
-  assign msix_addr_i = msix_addr_reg;
-  assign msix_data_i = msix_data_reg;
 
 endmodule
 

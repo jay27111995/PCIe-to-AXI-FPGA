@@ -17,10 +17,19 @@
 //   * RX credits per the R-Tile init/ack protocol (Intel example app):
 //     packed per-type counts, 0 initial credits = infinite; exhaustion of a
 //     credit type blocks delivery and is reported.
-//   * Host latencies: BAR MMIO read ~850-900 ns, MMIO write ~400-500 ns,
-//     DMA host-memory read completion 3-4 us (docs/performance.md).
+//   * Host latencies: BAR MMIO read ~850-900 ns, DMA host-memory read
+//     completion 3-4 us (docs/performance.md). A posted MMIO write costs the
+//     CPU wr_gap cycles before its next access (issue cost, not a latency).
 //   * Completion timeout: a BAR read with no CplD returns all-ones, exactly
 //     like a real root complex, and is reported as COMPLETION TIMEOUT.
+//   * 32-bit MMIO (readl/writel) issues 1-DW TLPs (Length=1, First BE=F,
+//     Last BE=0), like a CPU does; Linux programs the MSI-X table this way.
+//   * MWr to the x86 MSI window 0xFEExxxxx is an interrupt message: it is
+//     queued for SIM_CMD_IRQ_WAIT instead of being written to host memory.
+//   * TLP rule checks on everything the DUT sends (Byte Enable rules,
+//     3DW header for addresses < 4 GB, CplD Length / Byte Count / Lower
+//     Address / RCB). A real root complex may flag these as Malformed or
+//     Unexpected Completion (AER, possibly a hung CPU load).
 //
 // Usage: ./sim_server [-v] [-s socket] [options]   (see -h)
 //=============================================================================
@@ -96,10 +105,23 @@ static std::map<uint64_t, uint64_t> host_mem;
 
 struct BarRead {
   uint8_t tag;
+  uint32_t addr = 0;   // request address (DW aligned)
+  int bytes_total = 0; // requested bytes
+  int bytes_done = 0;  // bytes received in CplDs so far
   bool done = false;
-  uint64_t data = 0;
+  uint32_t dw[8] = {0}; // first 8 DW of the completion data
   uint64_t done_cycle = 0;
 };
+
+// MSI/MSI-X messages that reached the host interrupt controller
+struct Irq {
+  uint64_t cycle;
+  uint64_t addr;
+  uint32_t data;
+};
+static std::deque<Irq> irq_q;
+
+static bool is_msi_addr(uint64_t a) { return (a >> 20) == 0xFEE; }
 static std::map<uint8_t, BarRead> bar_reads;
 static uint8_t next_tag = 0x80;
 
@@ -111,6 +133,7 @@ struct Stats {
   uint64_t tx_tlps = 0, tx_violations = 0, tx_extra_seg = 0;
   uint64_t cto = 0, crdt_stall_cycles = 0;
   uint64_t dma_mrd = 0, dma_mwr = 0, bar_rd = 0, bar_wr = 0;
+  uint64_t tlp_rule = 0, cpl_err = 0, rcb = 0, irqs = 0;
 } st;
 
 static void print_stats(const char *when) {
@@ -125,6 +148,16 @@ static void print_stats(const char *when) {
          st.tx_tlps, st.tx_violations, st.tx_extra_seg);
   printf("[SIM]   COMPLETION TIMEOUTS: %lu   credit-stall cycles: %lu\n",
          st.cto, st.crdt_stall_cycles);
+  printf("[SIM]   MSI-X messages: %lu   TLP RULE VIOLATIONS: %lu   BAD "
+         "COMPLETIONS: %lu   RCB VIOLATIONS: %lu\n",
+         st.irqs, st.tlp_rule, st.cpl_err, st.rcb);
+}
+
+// Report a protocol problem (always printed, first few of each kind)
+static void violation(uint64_t &counter, const char *what) {
+  counter++;
+  if (counter <= 5 || verbose)
+    printf("[SIM] %lu %s\n", cycle, what);
 }
 
 //=============================================================================
@@ -315,30 +348,108 @@ static void tx_sample() {
   uint8_t type = (dw0 >> 24) & 0x1F;
   int len_dw = dw0 & 0x3FF;
 
-  if (fmt == 0b001 && type == 0) { // MRd64 from DMA
+  uint8_t fbe = h[2] & 0xF, lbe = (h[2] >> 4) & 0xF;
+  bool hdr4 = fmt & 1;
+  uint64_t addr =
+      hdr4 ? (((uint64_t)h[1] << 32) | (h[0] & ~3u)) : (uint64_t)(h[1] & ~3u);
+  char msg[160];
+
+  // Memory request rules (PCIe Base Spec 2.2.4.1 / 2.2.5)
+  if (type == 0) { // MRd / MWr
+    if (hdr4 && (addr >> 32) == 0) {
+      snprintf(msg, sizeof(msg),
+               "TLP RULE: 4DW header for 32-bit address 0x%lx "
+               "(must use 3DW)",
+               addr);
+      violation(st.tlp_rule, msg);
+    }
+    if (len_dw == 1 && lbe != 0) {
+      snprintf(msg, sizeof(msg),
+               "TLP RULE: Length=1 with Last BE=0x%x (must be 0) "
+               "addr=0x%lx",
+               lbe, addr);
+      violation(st.tlp_rule, msg);
+    }
+    if (len_dw > 1 && (fbe == 0 || lbe == 0)) {
+      snprintf(msg, sizeof(msg),
+               "TLP RULE: Length=%d with First BE=0x%x Last BE=0x%x "
+               "addr=0x%lx",
+               len_dw, fbe, lbe, addr);
+      violation(st.tlp_rule, msg);
+    }
+  }
+
+  if ((fmt == 0b001 || fmt == 0b000) && type == 0) { // MRd from DMA
     uint8_t tag = (h[2] >> 8) & 0xFF;
-    uint64_t addr = ((uint64_t)h[1] << 32) | (h[0] & ~3u);
     st.dma_mrd++;
     schedule_cpl(cycle + P.cpl_lat, tag, addr, len_dw * 4);
     if (verbose)
-      printf("[SIM] %lu TX MRd64 addr=0x%lx tag=0x%02x len=%d\n", cycle, addr,
+      printf("[SIM] %lu TX MRd addr=0x%lx tag=0x%02x len=%d\n", cycle, addr,
              tag, len_dw);
-  } else if (fmt == 0b011 && type == 0) { // MWr64 (DMA or MSI-X)
-    uint64_t addr = ((uint64_t)h[1] << 32) | (h[0] & ~3u);
-    for (int q = 0; q < (len_dw + 1) / 2 && q < 4; q++)
-      host_mem[addr + q * 8] = ((uint64_t)d[q * 2 + 1] << 32) | d[q * 2];
-    st.dma_mwr++;
-    if (verbose)
-      printf("[SIM] %lu TX MWr64 addr=0x%lx len=%d\n", cycle, addr, len_dw);
+  } else if ((fmt == 0b011 || fmt == 0b010) && type == 0) { // MWr
+    if (is_msi_addr(addr)) {
+      st.irqs++;
+      irq_q.push_back({cycle, addr, d[0]});
+      if (len_dw != 1 || fbe != 0xF) {
+        snprintf(msg, sizeof(msg),
+                 "TLP RULE: MSI message must be 1 DW with First BE=F "
+                 "(len=%d fbe=0x%x)",
+                 len_dw, fbe);
+        violation(st.tlp_rule, msg);
+      }
+      if (verbose)
+        printf("[SIM] %lu TX MSI-X addr=0x%lx data=0x%x\n", cycle, addr, d[0]);
+    } else {
+      if (len_dw == 1) { // single DW lands in its lane of the QW
+        uint64_t q = addr & ~7ULL, v = host_mem[q];
+        v = (addr & 4) ? ((v & 0xFFFFFFFFULL) | ((uint64_t)d[0] << 32))
+                       : ((v & ~0xFFFFFFFFULL) | d[0]);
+        host_mem[q] = v;
+      }
+      for (int q = 0; len_dw > 1 && q < (len_dw + 1) / 2 && q < 4; q++)
+        host_mem[addr + q * 8] = ((uint64_t)d[q * 2 + 1] << 32) | d[q * 2];
+      st.dma_mwr++;
+      if (verbose)
+        printf("[SIM] %lu TX MWr addr=0x%lx len=%d\n", cycle, addr, len_dw);
+    }
   } else if (fmt == 0b010 && type == 0b01010) { // CplD for a BAR read
     uint8_t tag = (h[1] >> 8) & 0xFF;
+    int byte_count = h[2] & 0xFFF;
+    int lower = h[1] & 0x7F;
     auto it = bar_reads.find(tag);
-    if (it != bar_reads.end() && !it->second.done) {
-      it->second.done = true;
-      it->second.data = ((uint64_t)d[1] << 32) | d[0];
-      it->second.done_cycle = cycle;
-    } else if (verbose) {
-      printf("[SIM] %lu TX CplD with unexpected tag 0x%02x\n", cycle, tag);
+    if (it == bar_reads.end() || it->second.done) {
+      snprintf(msg, sizeof(msg),
+               "BAD COMPLETION: unexpected CplD tag 0x%02x (no request)", tag);
+      violation(st.cpl_err, msg);
+      return;
+    }
+    BarRead &br = it->second;
+    int remaining = br.bytes_total - br.bytes_done;
+    int exp_lower = (br.addr + br.bytes_done) & 0x7F;
+    if (byte_count != remaining || lower != exp_lower ||
+        len_dw * 4 > remaining) {
+      snprintf(msg, sizeof(msg),
+               "BAD COMPLETION: tag 0x%02x len=%d bc=%d la=0x%02x, expected "
+               "bc=%d la=0x%02x len<=%d",
+               tag, len_dw, byte_count, lower, remaining, exp_lower,
+               remaining / 4);
+      violation(st.cpl_err, msg);
+    }
+    // All but the last CplD must end on a naturally aligned RCB boundary
+    uint32_t end_addr = br.addr + br.bytes_done + len_dw * 4;
+    if (len_dw * 4 < remaining && end_addr % P.rcb != 0) {
+      snprintf(msg, sizeof(msg),
+               "RCB: partial CplD tag 0x%02x ends at 0x%x, not on a %d-byte "
+               "boundary",
+               tag, end_addr, P.rcb);
+      violation(st.rcb, msg);
+    }
+    for (int i = 0; i < len_dw && br.bytes_done / 4 + i < 8; i++)
+      br.dw[br.bytes_done / 4 + i] = d[i];
+    br.bytes_done += len_dw * 4;
+    if (br.bytes_done >= br.bytes_total) {
+      br.done = true;
+      br.done_cycle = cycle;
     }
   } else if (verbose) {
     printf("[SIM] %lu TX unknown TLP fmt=%d type=0x%x\n", cycle, fmt, type);
@@ -442,6 +553,7 @@ static void reset() {
   rx_q.clear();
   bar_reads.clear();
   host_mem.clear();
+  irq_q.clear();
   next_tag = 0x80;
 
   for (int i = 0; i < 10; i++)
@@ -479,49 +591,53 @@ static void reset() {
 //=============================================================================
 // Host CPU MMIO
 //=============================================================================
-static Tlp make_bar_mwr(uint32_t addr, uint64_t data) {
+// Posted BAR write as the CPU issues it: an 8-byte store is a 2-DW MWr
+// (BE F/F), a 4-byte store a 1-DW MWr (First BE F, Last BE 0, payload DW0).
+static Tlp make_bar_mwr(uint32_t addr, uint64_t data, int len_dw) {
   Tlp t;
-  t.hdr[3] = (0b011u << 29) | (0b00000u << 24) | 2; // MWr 4DW hdr, 2 DW
-  t.hdr[2] = (0x0100u << 16) | 0xFF;
+  t.hdr[3] = (0b011u << 29) | (0b00000u << 24) | (uint32_t)len_dw;
+  t.hdr[2] = (0x0100u << 16) | (len_dw == 1 ? 0x0Fu : 0xFFu);
   t.hdr[1] = 0;
   t.hdr[0] = addr & ~3u;
-  if (addr & 4) {
-    t.data[1] = (uint32_t)data;
-  } else {
-    t.data[0] = (uint32_t)data;
+  t.data[0] = (uint32_t)data;
+  if (len_dw == 2)
     t.data[1] = (uint32_t)(data >> 32);
-  }
   t.dvalid = true;
   t.cls = TC_P;
-  t.data_bytes = 8;
-  t.what = "MWr(BAR)";
+  t.data_bytes = len_dw * 4;
+  t.what = len_dw == 1 ? "MWr32(BAR)" : "MWr(BAR)";
   return t;
 }
 
-static void host_mmio_write(uint32_t addr, uint64_t data) {
+static void host_mmio_write(uint32_t addr, uint64_t data, int len_dw = 2) {
   st.bar_wr++;
-  rx_pending.push_back({cycle + P.h2d, make_bar_mwr(addr, data)});
+  rx_pending.push_back({cycle + P.h2d, make_bar_mwr(addr, data, len_dw)});
   // Posted: the CPU only spends wr_gap cycles before its next access
   for (int i = 0; i < P.wr_gap; i++)
     tick();
 }
 
-static uint64_t host_mmio_read(uint32_t addr) {
+// Non-posted BAR read of len_dw DWs (1 = readl, 2 = readq). Returns the first
+// two DWs of the completion data.
+static uint64_t host_mmio_read(uint32_t addr, int len_dw = 2) {
   st.bar_rd++;
   uint8_t tag = next_tag++;
   if (next_tag < 0x80)
     next_tag = 0x80;
   BarRead br;
   br.tag = tag;
+  br.addr = addr & ~3u;
+  br.bytes_total = len_dw * 4;
   bar_reads[tag] = br;
 
   Tlp t;
-  t.hdr[3] = (0b001u << 29) | (0b00000u << 24) | 2; // MRd 4DW hdr, 2 DW
-  t.hdr[2] = (0x0100u << 16) | ((uint32_t)tag << 8) | 0xFF;
+  t.hdr[3] = (0b001u << 29) | (0b00000u << 24) | (uint32_t)len_dw;
+  t.hdr[2] =
+      (0x0100u << 16) | ((uint32_t)tag << 8) | (len_dw == 1 ? 0x0Fu : 0xFFu);
   t.hdr[1] = 0;
   t.hdr[0] = addr & ~3u;
   t.cls = TC_NP;
-  t.what = "MRd(BAR)";
+  t.what = len_dw == 1 ? "MRd32(BAR)" : "MRd(BAR)";
   rx_pending.push_back({cycle + P.h2d, t});
 
   // CPU stalls until the completion arrives (or the root complex times out)
@@ -536,12 +652,24 @@ static uint64_t host_mmio_read(uint32_t addr) {
            addr, tag, cycle);
     v = ~0ULL;
   } else {
-    v = bar_reads[tag].data;
+    v = ((uint64_t)bar_reads[tag].dw[1] << 32) | bar_reads[tag].dw[0];
     for (int i = 0; i < P.d2h; i++) // completion travels back to the CPU
       tick();
   }
   bar_reads.erase(tag);
   return v;
+}
+
+// Wait until an interrupt message reaches the host (or timeout)
+static bool host_irq_wait(uint64_t timeout, Irq &out) {
+  uint64_t start = cycle;
+  while (irq_q.empty() && cycle - start < timeout)
+    tick();
+  if (irq_q.empty())
+    return false;
+  out = irq_q.front();
+  irq_q.pop_front();
+  return true;
 }
 
 //=============================================================================
@@ -568,15 +696,20 @@ static void handle_request(const SimRequest &req, SimResponse &resp) {
   case SIM_CMD_WRITE64:
     host_mmio_write(req.offset, req.data);
     break;
-  case SIM_CMD_READ32: {
-    uint64_t v = host_mmio_read(req.offset & ~7u);
-    resp.data = (req.offset & 4) ? (v >> 32) : (v & 0xFFFFFFFFu);
+  case SIM_CMD_READ32:
+    resp.data = host_mmio_read(req.offset, 1) & 0xFFFFFFFFu;
     break;
-  }
-  case SIM_CMD_WRITE32: {
-    uint64_t v = (req.offset & 4) ? ((req.data & 0xFFFFFFFFu) << 32)
-                                  : (req.data & 0xFFFFFFFFu);
-    host_mmio_write(req.offset & ~7u, v);
+  case SIM_CMD_WRITE32:
+    host_mmio_write(req.offset, req.data & 0xFFFFFFFFu, 1);
+    break;
+  case SIM_CMD_IRQ_WAIT: {
+    Irq irq;
+    if (host_irq_wait(req.offset ? req.offset : 500000, irq)) {
+      resp.data = irq.cycle;
+      resp.reserved = irq.data;
+    } else {
+      resp.status = SIM_ERR_TIMEOUT;
+    }
     break;
   }
   case SIM_CMD_RESET:
