@@ -164,8 +164,10 @@ proc do_create_pcie_bridge {} {
 	set_component_parameter_value core16_pf0_pci_msi_multiple_msg_cap_hwtcl {1}
 	set_component_parameter_value core16_pf0_pci_msix_bir_hwtcl {0}
 	set_component_parameter_value core16_pf0_pci_msix_pba_hwtcl {0}
-	set_component_parameter_value core16_pf0_pci_msix_pba_offset_hwtcl {34816.0}
-	set_component_parameter_value core16_pf0_pci_msix_table_offset_hwtcl {32768.0}
+	# MSI-X Table/PBA offsets are in QWORD (8-byte) units: 4096 = BAR0 0x8000,
+	# 4352 = BAR0 0x8800 (msix_table.sv). Byte values put them at 0x40000/0x44000.
+	set_component_parameter_value core16_pf0_pci_msix_pba_offset_hwtcl {4352.0}
+	set_component_parameter_value core16_pf0_pci_msix_table_offset_hwtcl {4096.0}
 	set_component_parameter_value core16_pf0_pci_msix_table_size_hwtcl {3}
 	set_component_parameter_value core16_pf0_pci_msix_table_size_vfcomm_cs2_hwtcl {0}
 	set_component_parameter_value core16_pf0_pci_type0_device_id_hwtcl {0xcafe}

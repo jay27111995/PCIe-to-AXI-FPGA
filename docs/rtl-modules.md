@@ -72,7 +72,11 @@ MSI-X Table + Pending Bit Array per PCIe Base Spec 6.8.2, 4 vectors.
   Linux masks every vector before disabling MSI-X, so this is safe with
   vfio-pci.
 - Must match the R-Tile IP: `core16_pf0_pci_msix_table_size_hwtcl = 3`
-  (4 vectors), BIR 0, table offset 0x8000, PBA offset 0x8800.
+  (4 vectors, encoded N-1), BIR 0, `..._table_offset_hwtcl = 4096` and
+  `..._pba_offset_hwtcl = 4352`. The offsets are in QWORD (8-byte) units:
+  4096 = 0x8000, 4352 = 0x8800 (byte values put them at 0x40000/0x44000).
+  Check with `lspci -vv`: `Vector table: BAR=0 offset=00008000`,
+  `PBA: BAR=0 offset=00008800`. `dma_test` refuses to enable MSI-X otherwise.
 
 ## dma_engine.sv - DMA Controller
 

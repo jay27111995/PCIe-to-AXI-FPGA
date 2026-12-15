@@ -36,6 +36,8 @@ public:
   // has no MSI-X capability (e.g. a pre-v3 bitstream).
   bool enableMsix();
   void disableMsix();
+  // True if the MSI-X capability places Table/PBA at BAR0 + the given offsets
+  bool checkMsixLayout(uint32_t table_off, uint32_t pba_off);
   // Wait for the next message. spin=true busy-polls the eventfd (lowest
   // latency, measures delivery rather than scheduler wake-up). Returns the
   // number of messages signalled since the last wait (0 on timeout).

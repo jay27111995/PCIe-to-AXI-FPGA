@@ -62,7 +62,52 @@ PCIe::Function::Function(const std::string &deviceStr) : mDeviceStr(deviceStr) {
 
 PCIe::Function::~Function() { disableMsix(); }
 
+bool PCIe::Function::checkMsixLayout(uint32_t table_off, uint32_t pba_off) {
+  struct vfio_region_info cfg = {.argsz = sizeof(cfg)};
+  cfg.index = VFIO_PCI_CONFIG_REGION_INDEX;
+  if (ioctl(mDeviceFd, VFIO_DEVICE_GET_REGION_INFO, &cfg) < 0) {
+    perror("MSI-X: config region");
+    return false;
+  }
+  auto rd = [&](uint32_t off, void *buf, size_t n) {
+    return pread(mDeviceFd, buf, n, cfg.offset + off) == (ssize_t)n;
+  };
+  // Walk the standard capability list for MSI-X (ID 0x11)
+  uint8_t ptr = 0;
+  if (!rd(0x34, &ptr, 1))
+    return false;
+  for (int guard = 0; ptr >= 0x40 && guard < 48; guard++) {
+    uint8_t id = 0, next = 0;
+    if (!rd(ptr, &id, 1) || !rd(ptr + 1, &next, 1))
+      return false;
+    if (id == 0x11) {
+      uint32_t table = 0, pba = 0;
+      if (!rd(ptr + 4, &table, 4) || !rd(ptr + 8, &pba, 4))
+        return false;
+      uint32_t t_bir = table & 7, t_off = table & ~7u;
+      uint32_t p_bir = pba & 7, p_off = pba & ~7u;
+      bool ok =
+          t_bir == 0 && p_bir == 0 && t_off == table_off && p_off == pba_off;
+      if (!ok)
+        fprintf(stderr,
+                "MSI-X: capability has Table BAR%u+0x%x, PBA BAR%u+0x%x; "
+                "design expects BAR0+0x%x / BAR0+0x%x - refusing to enable\n",
+                t_bir, t_off, p_bir, p_off, table_off, pba_off);
+      return ok;
+    }
+    ptr = next;
+  }
+  fprintf(stderr, "MSI-X: no MSI-X capability (bitstream before v3?)\n");
+  return false;
+}
+
 bool PCIe::Function::enableMsix() {
+  // The design's MSI-X Table/PBA live at BAR0 0x8000/0x8800. Refuse if the
+  // capability points elsewhere (e.g. wrong IP offsets): the kernel would
+  // write the vector table into whatever register block is there.
+  if (!checkMsixLayout(0x8000, 0x8800))
+    return false;
+
   struct vfio_irq_info info = {.argsz = sizeof(info)};
   info.index = VFIO_PCI_MSIX_IRQ_INDEX;
   if (ioctl(mDeviceFd, VFIO_DEVICE_GET_IRQ_INFO, &info) < 0 || info.count < 1) {

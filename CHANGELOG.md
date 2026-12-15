@@ -6,8 +6,16 @@
 hardware test pending.**
 
 - **Commit:** -
-- **SOF:** - (to be built as revid 0x1A)
+- **SOF:** - (0x1B pending)
 - **Tag:** -
+
+Build 0x1A (`fe64b94`): timing met (setup +17 ps, hold +16 ps, Fmax 504 MHz),
+but the MSI-X Table/PBA offsets were set in bytes; the IP takes QWORDs, so
+the capability pointed at BAR0 0x40000/0x44000 (aliases the DMA registers).
+MSI-X not enabled on 0x1A. Everything else verified on 0x1A hardware:
+dump_debug status/test/latency, dma_test regs, polled h2c/c2h 8 B - 4 KB,
+1-DW BAR write/read at +0/+4, 0x8000 no longer aliasing DMA, unmapped
+0x9000 reads 0, no AER errors.
 
 ### Changes
 - New `msix_table.sv`: MSI-X Table (4 vectors) + PBA at BAR0 0x8000 / 0x8800,
@@ -27,6 +35,9 @@ hardware test pending.**
   - Lower Address of the 2nd and later CplDs of a multi-CplD read did not
     advance after an 8-DW CplD (64 B read: second CplD had LA 0x00, not 0x20).
     Likely cause of the host hang seen with a 64 B (AVX-512) BAR read on 0x0D.
+- R-Tile IP MSI-X offsets in QWORD units (4096/4352), fixed after 0x1A.
+- Host: `enableMsix()` checks the MSI-X capability layout (Table BAR0+0x8000,
+  PBA BAR0+0x8800) from config space and refuses to enable otherwise.
 - Host: `dma_test h2c_irq | c2h_irq | irq [size] [iters]` (vfio MSI-X eventfd,
   timed start write -> interrupt, C2H data checked at interrupt time);
   `dump_debug msix`; trace decoder shows the correct 3DW address and BEs.
