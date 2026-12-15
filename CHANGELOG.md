@@ -56,8 +56,8 @@ dump_debug status/test/latency, dma_test regs, polled h2c/c2h 8 B - 4 KB,
 | Co-sim `dma_test sim irq` 8 B - 4 KB, both directions | PASS, 0 TLP rule / completion / RCB violations |
 | Co-sim with 30 % TX backpressure | PASS |
 
-### Simulation Benchmarks (500 MHz)
-Unchanged from v2.0: read 12 ns, write 26 ns, 0.57 / 0.88 GB/s.
+### Performance
+See [Performance](docs/performance.md) for hardware and simulation measurements of this version.
 
 ### Known Issues
 - Not yet built or tested on hardware.
@@ -99,22 +99,8 @@ Unchanged from v2.0: read 12 ns, write 26 ns, 0.57 / 0.88 GB/s.
 | FPGA: dma_test h2c / c2h 8 - 4096 B | PASS |
 | FPGA: dma_test h2c 64 x10, c2h 256 x10 | 20/20 PASS |
 
-### Latency Measurements (Hardware @ 500 MHz)
-| Measurement | Direction | Value |
-|-------------|-----------|-------|
-| BAR MMIO read (wall clock) | Host→FPGA→Host | ~722-755 ns |
-| FPGA internal (MRd→CplD) | Host→FPGA | 12 ns (6 cycles) |
-| AXI write (W→B) | Host→FPGA | 2 ns (1 cycle) |
-| AXI read (AR→R) | Host→FPGA | 6 ns (3 cycles) |
-| DMA read from host (first / next) | FPGA→Host→FPGA | ~2.3 us / ~0.63 us |
-
-### Simulation Benchmarks (500 MHz)
-| Metric | Value |
-|--------|-------|
-| Read latency | 12 ns (6 cycles) |
-| Write latency | 26 ns (13 cycles) |
-| Read bandwidth | ~0.57 GB/s |
-| Write bandwidth | ~0.88 GB/s |
+### Performance
+See [Performance](docs/performance.md) for hardware and simulation measurements of this version.
 
 ### Known Issues
 - PCIe link trains at 16 GT/s (Gen4) instead of 32 GT/s
@@ -148,22 +134,8 @@ Unchanged from v2.0: read 12 ns, write 26 ns, 0.57 / 0.88 GB/s.
 | FPGA: dma_test all | PASS |
 | FPGA: dma_test latency | PASS |
 
-### Latency Measurements (Hardware @ 500 MHz)
-| Measurement | Direction | Value |
-|-------------|-----------|-------|
-| BAR MMIO read (wall clock) | Host→FPGA→Host | ~850-900 ns |
-| FPGA internal (MRd→CplD) | Host→FPGA | 10 ns (5 cycles) |
-| AXI write (W→B) | Host→FPGA | ~2 ns (1 cycle) |
-| AXI read (AR→R) | Host→FPGA | ~4 ns (2 cycles) |
-| DMA read from host | FPGA→Host→FPGA | ~3-4 μs |
-
-### Simulation Benchmarks (500 MHz)
-| Metric | Value |
-|--------|-------|
-| Read latency | 10 ns (5 cycles) |
-| Write latency | 24 ns (12 cycles) |
-| Read bandwidth | ~0.67 GB/s |
-| Write bandwidth | ~1.11 GB/s |
+### Performance
+See [Performance](docs/performance.md) for hardware and simulation measurements of this version.
 
 ### Known Issues
 - `bw_test` disabled - rapid BAR accesses cause PCIe link hang (needs RTL flow control fix)

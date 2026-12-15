@@ -22,6 +22,11 @@ cd tb && ./run_tests.sh     # Run regression + benchmarks
 
 ### Hardware
 
+Build the bitstream with `./build_fpga.sh <revid>` and program it with the
+step-by-step procedure in [FPGA Build](docs/fpga-build.md#programming)
+(remove device, disable link, JTAG program, re-enable link, rescan, bind
+vfio-pci, verify).
+
 ```bash
 # Build host tools
 cd host && ./build.sh

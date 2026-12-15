@@ -14,9 +14,19 @@ Performance measurements, analysis, and optimization roadmap for the PCIe-AXI br
 | Max Read Request Size | 32 bytes (8 DW) |
 | Outstanding Transactions | 1 |
 
-**Observed link (build 0x19):** `LnkCap 32GT/s x16`, but `LnkSta 16GT/s (downgraded) x16`,
-i.e. the link currently trains at Gen4, not Gen5. Root complex: MaxPayload 512 B,
-MaxReadReq 512 B (the design itself only uses 32 B TLPs).
+## Test Platform
+
+All hardware measurements below use the same setup unless a version says
+otherwise.
+
+| | |
+|---|---|
+| FPGA | Intel Agilex 7, R-Tile PCIe hard IP, core clock 500 MHz |
+| Host CPU | Intel Xeon Gold 6336Y @ 2.40 GHz, 4 TB RAM |
+| Root port | Ice Lake PCIe root port (0000:b0:02.0), endpoint 0000:b1:00.0 |
+| OS / access | Linux, vfio-pci (IOMMU enabled) |
+| Link | `LnkCap 32GT/s x16`, `LnkSta 16GT/s (downgraded) x16`: trains at Gen4, not Gen5 |
+| Root complex limits | MaxPayload 512 B, MaxReadReq 512 B (the design only uses 32 B TLPs) |
 
 **Reference:** Intel R-Tile Performance Design Example achieves ~59 GB/s read/write on Gen5 x16.
 
@@ -53,9 +63,6 @@ Wall clock from DMA start command to completion status, includes:
 - 1 outstanding transaction
 - 32/64 entry sniffers
 
-**Platform:** Agilex 7 FPGA @ 500 MHz  
-**Host:** Intel Xeon Gold 6336Y @ 2.40GHz, 4TB RAM, Ice Lake PCIe Root Port
-
 #### Latency
 
 | Metric | Access Size | Value | Method | Description |
@@ -83,8 +90,6 @@ Wall clock from DMA start command to completion status, includes:
 - 128/128/256 entry sniffers (M20K)
 - Timing: setup +0.043 ns, hold +0.012 ns, Fmax 511 MHz (500 MHz target)
 
-**Platform:** Agilex 7 FPGA @ 500 MHz, link at 16 GT/s x16 (see Current Configuration)
-**Host:** Intel Xeon Gold 6336Y @ 2.40GHz, 4TB RAM, Ice Lake PCIe Root Port
 **Measured:** 2026-12-14, 0 PCIe completion timeouts during all runs
 
 #### Latency
@@ -139,6 +144,20 @@ See the host memory fetch latency above for the DMA read path.
 - Varying payload sizes (32B, 64B, 128B, 256B)
 - Multiple outstanding transactions
 - Separate read/write/bidirectional tests
+
+## Simulation Benchmarks
+
+Verilator, 500 MHz, from `tb/run_tests.sh bench` (`test_benchmark.cpp`):
+idealised testbench, no host or link latency.
+
+| Metric | v1 (0x0D) | v2 (0x19) | v3 (0x1A/0x1B) |
+|--------|-----------|-----------|----------------|
+| Read latency | 10 ns (5 cycles) | 12 ns (6 cycles) | 12 ns (6 cycles) |
+| Write latency | 24 ns (12 cycles) | 26 ns (13 cycles) | 26 ns (13 cycles) |
+| Read bandwidth | ~0.67 GB/s | ~0.57 GB/s | ~0.57 GB/s |
+| Write bandwidth | ~1.11 GB/s | ~0.88 GB/s | ~0.88 GB/s |
+
+v2 adds one cycle of read latency (synchronous M20K RAM read).
 
 ## Efficiency Analysis
 

@@ -228,7 +228,9 @@ QW3 [255:192]: {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
 
 ## Hardware Testing
 
-After simulation passes, test on FPGA hardware:
+After simulation passes, build and program the FPGA following
+[FPGA Build](fpga-build.md) (build, then the Programming steps 1-5; check the
+`lspci -vv` MSI-X lines before using MSI-X). Then test:
 
 ```bash
 # Build host tools
