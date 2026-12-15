@@ -65,12 +65,10 @@ Wall clock from DMA start command to completion status, includes:
 | AXI slave write | 8 bytes | ~2 ns (1 cycle) | Sniffer timestamps | Bridge → RAM: W handshake → B response |
 | AXI slave read | 8 bytes | ~4 ns (2 cycles) | Sniffer timestamps | Bridge → RAM: AR handshake → R data |
 
-#### DMA Transfer Time
+#### DMA / Host Memory Access
 
 | Transfer | Size | Time | Method | Description |
 |----------|------|------|--------|-------------|
-| H2C | 64B | ~11 μs | Host wall clock | Host memory → FPGA RAM (FPGA issues MRd to host, receives CplD) |
-| C2H | 256B | ~1.5 μs | Host wall clock | FPGA RAM → Host memory (FPGA issues MWr to host) |
 | Host memory fetch | 8B | ~3-4 μs | Sniffer | FPGA TX MRd → RX CplD (memory read latency) |
 
 ### Design v2 (Build 0x19, commit 17977b9)
@@ -98,7 +96,7 @@ Wall clock from DMA start command to completion status, includes:
 | Host memory fetch, first | 32 bytes | ~2.3 us | Sniffer: TX MRd → RX CplD (`dma_test latency`) |
 | Host memory fetch, next | 32 bytes | ~0.63 us | Same trace, following MRd → CplD |
 
-#### DMA Transfer Time
+#### DMA / Host Memory Access
 
 | Transfer | Size | Time | Runs |
 |----------|------|------|------|
@@ -128,13 +126,8 @@ Wall clock from DMA start command to completion status, includes:
 | AXI slave read | ~4 ns (2 cycles) | 6 ns (3 cycles) | +1 cycle, synchronous RAM read |
 | AXI slave write | ~2 ns (1 cycle) | 2 ns (1 cycle) | |
 | Host memory fetch | ~3-4 us | ~2.3 us first / ~0.63 us next | v1 did not separate first/next |
-| DMA H2C 64 B | ~11 us | ~6.4 us | * |
-| DMA C2H 256 B | ~1.5 us | ~4.9 us | * |
 | DMA 1024 B / 4096 B | not measured | PASS / PASS | 0x17 (same R-Tile interface as v1): mismatch / host hang |
 | Bytes per TLP | 8 | 32 | |
-
-\* v1 DMA times were measured with an older `dma_test` (before it used a real DMA buffer
-on hardware). A re-measurement of v1 with the current tools is planned.
 
 ### Throughput
 
