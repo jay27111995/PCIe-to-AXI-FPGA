@@ -25,3 +25,12 @@ tb/obj_dir_sim_server/
 tb/obj_dir_rx_fifo/
 tb/obj_dir_rx_fifo.build.log
 tb/sim_server.new
+
+# NFS silly-rename leftovers
+.nfs*
+
+# Scratch test output
+tb/*_out.txt
+tb/full_output.txt
+tb/obj_dir_burst/
+tb/obj_dir_dma_burst/
