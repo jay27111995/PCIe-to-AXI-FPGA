@@ -61,7 +61,6 @@ Wall clock from DMA start command to completion status, includes:
 | Metric | Access Size | Value | Method | Description |
 |--------|-------------|-------|--------|-------------|
 | BAR MMIO read | 8 bytes | ~850-900 ns | Host wall clock | Host issues MRd (2 DW), waits for CplD |
-| BAR MMIO write | 8 bytes | ~400-500 ns | Host wall clock | Host issues MWr (2 DW), posted |
 | FPGA bridge latency | 8 bytes | 10 ns (5 cycles) | Sniffer timestamps | RX MRd from host → TX CplD to host |
 | AXI slave write | 8 bytes | ~2 ns (1 cycle) | Sniffer timestamps | Bridge → RAM: W handshake → B response |
 | AXI slave read | 8 bytes | ~4 ns (2 cycles) | Sniffer timestamps | Bridge → RAM: AR handshake → R data |
