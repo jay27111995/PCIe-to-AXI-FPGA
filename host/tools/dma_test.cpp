@@ -408,6 +408,7 @@ void usage(const char *prog) {
   printf("  h2c_irq    H2C with MSI-X completion (timed, iterations)\n");
   printf("  c2h_irq    C2H with MSI-X completion (timed, iterations)\n");
   printf("  irq        Both, with MSI-X completion\n");
+  printf("  irq_trace  One MSI-X transfer per direction, FPGA vs. host time\n");
   printf("\nDefault size: 64 bytes, iterations: 10\n");
   printf("Example: %s sim all 256\n", prog);
 }
@@ -528,6 +529,85 @@ void test_latency(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
 }
 
 //=============================================================================
+// Interrupt trace: split one MSI-X transfer into FPGA time (PCIe sniffer)
+// and time outside the FPGA (start write to device + interrupt delivery).
+// Runs in one process: vfio resets the function on every open, which
+// clears the sniffer.
+//=============================================================================
+#define PCIE_TRACE_DEPTH 128 // pcie_sniffer DEPTH
+
+bool test_irq_trace(PCIe::BAR &bar, IrqCtx &c, void *hostBuf, uint64_t iova,
+                    uint32_t size, bool c2h) {
+  printf("\n=== %s %u B with MSI-X: FPGA vs. host time ===\n",
+         c2h ? "C2H" : "H2C", size);
+  double host_us = 0, sim_ns = 0;
+  // Warm-up transfer (IOTLB, caches), not traced
+  if (!irq_transfer(bar, c, hostBuf, iova, size, c2h, 0, &host_us, &sim_ns))
+    return false;
+  pcie_clear(bar);
+  pcie_start(bar);
+  bool ok =
+      irq_transfer(bar, c, hostBuf, iova, size, c2h, 1, &host_us, &sim_ns);
+  pcie_stop(bar);
+  if (!ok)
+    return false;
+
+  int cnt = (int)bar.read64(PCIE_ENTRY_COUNT);
+  bool have_start = false, have_msi = false;
+  uint32_t t_start = 0, t_msi = 0, t_first = 0, t_last = 0;
+  int n_data = 0;
+  for (int j = 0; j < cnt && j < PCIE_TRACE_DEPTH; j++) {
+    uint64_t b = PCIE_TRACE + j * PCIE_ENTRY_SIZE;
+    uint64_t qw0 = bar.read64(b), qw1 = bar.read64(b + 8);
+    uint64_t qw2 = bar.read64(b + 16), qw6 = bar.read64(b + 48);
+    uint32_t dw0 = qw1 >> 32;
+    int fmt = (dw0 >> 29) & 7, type = (dw0 >> 24) & 0x1F;
+    int dir = qw6 & 1; // 0 = RX (host -> FPGA), 1 = TX
+    uint32_t ts = (qw6 >> 1) & 0xFFFFFFFF;
+    bool mwr = type == 0 && fmt >= 2, mrd = type == 0 && fmt < 2;
+    uint64_t addr =
+        (fmt & 1) ? ((qw0 >> 32) << 32) | (qw0 & 0xFFFFFFFF) : (qw0 >> 32);
+    if (mwr && dir == 0 && (addr & 0xFFFF) == DMA_CTRL && (qw2 & CTRL_START)) {
+      t_start = ts; // start write arrives at the FPGA
+      have_start = true;
+      have_msi = false;
+      n_data = 0;
+    } else if (have_start && mwr && dir == 1 && (addr >> 20) == 0xFEE) {
+      t_msi = ts;
+      have_msi = true;
+    } else if (have_start && !have_msi &&
+               ((c2h && mwr && dir == 1) || (!c2h && mrd && dir == 1) ||
+                (!c2h && type == 0x0A && dir == 0))) {
+      if (n_data++ == 0)
+        t_first = ts;
+      t_last = ts;
+    }
+  }
+  if (!have_start || !have_msi) {
+    printf("  [X] trace incomplete (%d entries, start=%d msi=%d)\n", cnt,
+           have_start, have_msi);
+    return false;
+  }
+  double fpga_ns = (double)(t_msi - t_start) * CLOCK_PERIOD_NS;
+  printf("  FPGA (sniffer), from start MWr RX:\n");
+  printf("    first %s       +%u ns\n", c2h ? "data MWr TX" : "MRd TX     ",
+         (t_first - t_start) * CLOCK_PERIOD_NS);
+  printf("    last %s        +%u ns   (%d data TLPs)\n",
+         c2h ? "data MWr TX" : "CplD RX    ",
+         (t_last - t_start) * CLOCK_PERIOD_NS, n_data);
+  printf("    MSI-X MWr TX           +%.0f ns\n", fpga_ns);
+  if (c.sim) {
+    printf("  Sim: start write issue -> MSI-X at host: %.0f ns\n", sim_ns);
+  } else {
+    printf("  Host wall clock, start write -> MSI-X seen: %.2f us\n", host_us);
+    printf("  Outside the FPGA (start write to device + interrupt to "
+           "userspace): %.2f us\n",
+           host_us - fpga_ns / 1000.0);
+  }
+  return true;
+}
+
+//=============================================================================
 // Main
 //=============================================================================
 int main(int argc, char *argv[]) {
@@ -620,6 +700,17 @@ int main(int argc, char *argv[]) {
   } else if (strcmp(cmd, "latency") == 0) {
     test_latency(bar, simBarRaw, hostDmaBuf, iova, size);
     return 0;
+  } else if (strcmp(cmd, "irq_trace") == 0) {
+    IrqCtx ic;
+    ic.pf = pf.get();
+    ic.sim = simBarRaw;
+    if (!irq_setup(bar, ic)) {
+      printf("  [X] FAIL: cannot enable MSI-X\n");
+      return 1;
+    }
+    bool ok = test_irq_trace(bar, ic, hostDmaBuf, iova, size, false);
+    ok &= test_irq_trace(bar, ic, hostDmaBuf, iova, size, true);
+    return ok ? 0 : 1;
   } else if (strcmp(cmd, "h2c_irq") == 0 || strcmp(cmd, "c2h_irq") == 0 ||
              strcmp(cmd, "irq") == 0) {
     IrqCtx ic;

@@ -49,10 +49,18 @@ Measure separately for:
 - **FPGA-side**: Sniffer timestamp delta between RX TLP and TX response (2 ns resolution at 500 MHz)
 
 ### DMA Transfer Time
-Wall clock from DMA start command to completion status, includes:
-- Descriptor setup
-- PCIe transaction(s)
-- Completion polling overhead
+Polling the done bit is not a usable completion time (each poll is a ~0.8 us
+BAR read, and C2H "done" only means the writes were issued). From v3 the
+transfer is completed by MSI-X vector 0 (`dma_test h2c_irq | c2h_irq | irq`):
+- **Host wall clock**: `CLOCK_MONOTONIC` from the start write to the MSI-X
+  eventfd firing (busy-polled). Includes the start write reaching the device
+  and the interrupt reaching userspace (interrupt remapping, kernel vfio
+  handler, eventfd).
+- **FPGA-side** (`dma_test irq_trace`): PCIe sniffer, start MWr RX ->
+  MSI-X MWr TX, in the same process (vfio resets the function on open,
+  which clears the sniffer).
+- For C2H the MSI-X follows the data MWrs (posted ordering); the tool checks
+  that the data is in host memory when the interrupt arrives.
 
 ## Hardware Measurements
 
@@ -125,6 +133,49 @@ See the host memory fetch latency above for the DMA read path.
 - The first BAR read after each tool start takes ~6.4 us (one-time; excluded above).
 - The first host memory fetch likely includes an IOMMU IOTLB miss (page-table walk for the freshly mapped DMA buffer); later fetches hit the IOTLB.
 - All DMA runs verify the data.
+
+### Design v3 (Build 0x1B, commit fec3be3)
+
+Same datapath as v2 plus MSI-X (vector 0 = DMA done), so only the DMA
+completion measurements are new; everything else is as in v2.
+
+**Measured:** 2026-12-16
+
+#### DMA with MSI-X completion (host wall clock)
+
+100 transfers per size and direction, all PASS, C2H data in host memory at
+interrupt time, no extra messages.
+
+| Size | H2C min / avg / max (us) | C2H min / avg / max (us) |
+|------|--------------------------|--------------------------|
+| 8 B | 4.16 / 4.90 / 23.89 | 3.74 / 4.77 / 78.71 |
+| 64 B | 4.92 / 5.23 / 13.36 | 3.77 / 3.81 / 4.22 |
+| 256 B | 10.60 / 11.64 / 27.53 | 5.83 / 6.01 / 13.88 |
+| 1 KB | 25.36 / 25.74 / 29.58 | 4.94 / 5.00 / 5.40 |
+| 4 KB | 90.08 / 91.49 / 102.83 | 6.53 / 6.87 / 10.43 |
+
+#### FPGA time vs. time outside the FPGA (`dma_test irq_trace`)
+
+Single traced transfer after a warm-up, from the PCIe sniffer:
+
+| Transfer | FPGA: start MWr RX -> MSI-X TX | Host wall clock | Outside the FPGA |
+|----------|-------------------------------|-----------------|------------------|
+| H2C 64 B (2 MRd) | 1.76 us | 5.58 us | 3.82 us |
+| H2C 256 B (8 MRd) | 5.49 us | 9.08 us | 3.59 us |
+| C2H 64 B (2 MWr) | 0.086 us | 4.25 us | 4.17 us |
+| C2H 256 B (8 MWr) | 0.290 us | 4.10 us | 3.81 us |
+
+- About 3.6-4.2 us of every completion is outside the FPGA: the posted start
+  write travelling to the device plus interrupt delivery to userspace. For C2H
+  this is >90 % of the measured time; the FPGA sends the MSI-X 14 ns after the
+  last data MWr.
+- H2C is bounded by host memory reads: one 32 B MRd outstanding at a time,
+  ~0.68 us per round trip (8 in 5.4 us), so 4 KB (128 reads) takes ~90 us.
+- C2H data path: 8 x 32 B MWr in 226 ns (~1.1 GB/s at the TLP level).
+- The host overhead varies between runs of the tool, not within one: the
+  same `c2h_irq 256 100` gave min 3.83 us in one run and 5.21 us in the next,
+  while the FPGA part is ~0.3 us. Likely interrupt CPU placement / idle
+  states (not verified; check with IRQ affinity and CPU pinning).
 
 ### v1 vs v2 Comparison
 
@@ -212,6 +263,8 @@ Descriptor-based transfers for zero-copy I/O.
 | 0x17 | 662ae0a | +0.036 ns | + DMA/bridge bug fixes, write staging removed |
 | 0x18 | 662ae0a+ | +0.050 ns | + RX segment FIFO, TX readyLatency adapter |
 | 0x19 | 17977b9 | +0.043 ns | + R-Tile credit init fix. **Design v2**, hardware-verified (see above) |
+| 0x1A | fe64b94 | +0.017 ns | + MSI-X table, bridge 1-DW/CplD fixes. MSI-X offsets wrong (bytes, IP takes QWORDs) |
+| 0x1B | fec3be3 | +0.017 ns | + MSI-X offsets fixed. **Design v3**, hardware-verified (see above) |
 
 ## Test Commands
 
@@ -228,6 +281,12 @@ for i in $(seq 10); do sudo ./dma_test 0000:b1:00.0 h2c 64 | tail -1; done
 # DMA transfer test
 sudo ./dma_test 0000:b1:00.0 h2c 256
 sudo ./dma_test 0000:b1:00.0 c2h 256
+
+# DMA completed by MSI-X (v3), 100 runs, host wall clock
+sudo ./dma_test 0000:b1:00.0 irq 4096 100
+
+# FPGA time vs. time outside the FPGA for one MSI-X transfer (<= 256 B)
+sudo ./dma_test 0000:b1:00.0 irq_trace 256
 
 # Capture sniffer traces
 sudo ./dump_debug 0000:b1:00.0 start

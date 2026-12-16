@@ -2,11 +2,11 @@
 
 ## v3.0 - unreleased (MSI-X DMA completion)
 
-**DMA completion by MSI-X interrupt. Simulation verified; FPGA build and
-hardware test pending.**
+**DMA completion by MSI-X interrupt, hardware-verified on build 0x1B.**
 
-- **Commit:** -
-- **SOF:** - (0x1B pending)
+- **Commit:** `fec3be3`
+- **SOF:** `pcie-bridge-revid-0x1B-git-v1.0-68-g78b4a70-md5-404f8a147be4135523f73910da84a468.sof`
+  (built from `fec3be3`; `78b4a70` only changes docs)
 - **Tag:** -
 
 Build 0x1A (`fe64b94`): timing met (setup +17 ps, hold +16 ps, Fmax 504 MHz),
@@ -40,6 +40,7 @@ dump_debug status/test/latency, dma_test regs, polled h2c/c2h 8 B - 4 KB,
   PBA BAR0+0x8800) from config space and refuses to enable otherwise.
 - Host: `dma_test h2c_irq | c2h_irq | irq [size] [iters]` (vfio MSI-X eventfd,
   timed start write -> interrupt, C2H data checked at interrupt time);
+  `dma_test irq_trace` (FPGA time from the sniffer vs. host time);
   `dump_debug msix`; trace decoder shows the correct 3DW address and BEs.
 - Co-sim: 32-bit MMIO issues real 1-DW TLPs; MSI window (0xFEExxxxx) delivered
   as interrupts (`SIM_CMD_IRQ_WAIT`); TLP rule checker (BE rules, 3DW/4DW,
@@ -55,12 +56,15 @@ dump_debug status/test/latency, dma_test regs, polled h2c/c2h 8 B - 4 KB,
 | DMA burst / rx_seg_fifo / rtile_crdt / bridge / sniffer unit tests | 13/13, 4/4, 8/8, 5/5, 6/6 PASS |
 | Co-sim `dma_test sim irq` 8 B - 4 KB, both directions | PASS, 0 TLP rule / completion / RCB violations |
 | Co-sim with 30 % TX backpressure | PASS |
+| FPGA 0x1B: `lspci` MSI-X Count=4, Table BAR0+0x8000, PBA BAR0+0x8800 | PASS |
+| FPGA 0x1B: dump_debug test, dma_test regs, polled h2c/c2h 8 B - 4 KB | PASS |
+| FPGA 0x1B: dma_test irq 8 B - 4 KB x100, both directions | 1000/1000 PASS |
+| FPGA 0x1B: dma_test irq_trace 64 / 256 B | PASS |
 
 ### Performance
 See [Performance](docs/performance.md) for hardware and simulation measurements of this version.
 
 ### Known Issues
-- Not yet built or tested on hardware.
 - MSI-X Enable / Function Mask are not observed (no R-Tile configuration
   output interface); per-vector mask and address check are used instead.
 - CplDs are at most 32 B, so BAR reads > 32 B are split off the 64 B RCB.

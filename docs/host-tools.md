@@ -87,6 +87,7 @@ sudo ./dma_test <device> <command> [size] [iterations]
 | `h2c`, `c2h`, `all`   | Polled transfer (done bit), data verified         |
 | `h2c_irq`, `c2h_irq`  | Transfer completed by MSI-X vector 0, timed       |
 | `irq`                 | Both directions with MSI-X                        |
+| `irq_trace`           | One MSI-X transfer per direction: FPGA time (sniffer) vs. host wall clock (sizes up to 256 B fit the trace) |
 | `latency`             | Host memory read latency from the PCIe sniffer    |
 | `regs`                | DMA register access only                          |
 
