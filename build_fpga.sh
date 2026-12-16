@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PCIe-to-AXI Bridge FPGA Build Script for Intel Agilex 7 R-Tile
+# rtile-pcie-axi-dma FPGA build script (Intel Agilex 7 R-Tile)
 
 set -o pipefail
 
@@ -19,7 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 
 echo "=========================================="
-echo "PCIe-to-AXI Bridge FPGA Build"
+echo "rtile-pcie-axi-dma FPGA Build"
 echo "Revision ID: ${revid}"
 echo "Build dir: ${BUILD_DIR}"
 echo "=========================================="

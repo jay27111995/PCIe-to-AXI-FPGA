@@ -1,6 +1,7 @@
-# PCIe-to-AXI FPGA Bridge
+# rtile-pcie-axi-dma
 
-Intel R-Tile PCIe Gen5 x16 to AXI bridge with DMA engine and debug sniffers for Agilex 7 FPGA.
+PCIe-to-AXI bridge with bidirectional DMA, MSI-X and debug sniffers for the
+Intel Agilex 7 R-Tile (PCIe Gen5 x16).
 
 ## Features
 

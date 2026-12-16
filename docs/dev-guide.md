@@ -1,6 +1,7 @@
 # Development Guide
 
-This guide covers the development and testing workflow for the PCIe-to-AXI FPGA bridge project.
+This guide covers the development and testing workflow for rtile-pcie-axi-dma
+(PCIe-to-AXI bridge with DMA on the Agilex 7 R-Tile).
 
 ## Code Formatting (RTL)
 
