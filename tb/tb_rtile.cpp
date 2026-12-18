@@ -1090,6 +1090,135 @@ test13:
     }
   }
 
+  // Test 19: C2H with completion write-back
+  // Record {seq, dir=1, done=1} lands at wb_addr after every data MWr.
+  printf("Test 19: C2H completion write-back\n");
+  {
+    bool ok = true;
+    const uint64_t WB = 0x1C0000000ULL;
+    uint64_t seq0 = 0;
+    send_mrd(0x0038, 0x70);
+    ok &= wait_cpld_any(0x70, &seq0);
+    for (int q = 0; q < 16; q++) {
+      send_mwr(0x1700 + q * 8, 0x1919000000000000ULL | q);
+      for (int i = 0; i < 5; i++)
+        tick();
+    }
+    host_mem.erase(WB);
+    send_mwr(0x0030, WB);
+    for (int i = 0; i < 5; i++)
+      tick();
+    size_t log0 = mwr_log.size();
+    dma_start(0x1A0000000ULL, 0x1700, 128, 0xB); // start + C2H + wb_en
+    int wb_idx = -1;
+    for (int i = 0; i < 300 && wb_idx < 0; i++) {
+      tick();
+      for (size_t j = log0; j < mwr_log.size(); j++)
+        if (mwr_log[j].addr == WB)
+          wb_idx = (int)j;
+    }
+    uint64_t exp = ((seq0 + 1) << 32) | 0x3;
+    ok &= wb_idx >= 0 && host_mem.count(WB) && host_mem[WB] == exp;
+    int data_before = 0;
+    for (size_t j = log0; j < mwr_log.size(); j++) {
+      if (mwr_log[j].addr == WB || is_msi_addr(mwr_log[j].addr))
+        continue;
+      if ((int)j > wb_idx)
+        ok = false; // data after the record
+      else
+        data_before++;
+    }
+    ok &= data_before == 4; // 128 B = 4 x 32 B MWr
+    for (int q = 0; q < 16; q++)
+      ok &= host_mem[0x1A0000000ULL + q * 8] == (0x1919000000000000ULL | q);
+    uint64_t seq1 = 0, st = 0;
+    send_mrd(0x0038, 0x71);
+    ok &= wait_cpld_any(0x71, &seq1) && seq1 == seq0 + 1;
+    send_mrd(0x0008, 0x72);
+    ok &= wait_cpld_any(0x72, &st) && (st & 2);
+    printf("    record=0x%016lx (exp 0x%016lx), %d data MWr before it, "
+           "seq %lu->%lu\n",
+           host_mem.count(WB) ? host_mem[WB] : 0, exp, data_before, seq0, seq1);
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
+  }
+
+  // Test 20: H2C with write-back and MSI-X: data -> record -> interrupt
+  printf("Test 20: H2C write-back + MSI-X ordering\n");
+  {
+    bool ok = true;
+    const uint64_t WB = 0x1C0000040ULL;
+    msix_program(0, 0xFEE04000, 0x55, false);
+    host_mem[0x1B0000000ULL] = 0x2020202020202020ULL;
+    host_mem.erase(WB);
+    send_mwr(0x0030, WB);
+    for (int i = 0; i < 5; i++)
+      tick();
+    uint64_t seq0 = 0;
+    send_mrd(0x0038, 0x73);
+    ok &= wait_cpld_any(0x73, &seq0);
+    size_t log0 = mwr_log.size();
+    dma_start(0x1B0000000ULL, 0x1780, 8, 0xD); // start + H2C + irq + wb
+    for (int i = 0; i < 400 && find_msi(log0) < 0; i++)
+      tick();
+    int msi = find_msi(log0), wb_idx = -1;
+    for (size_t j = log0; j < mwr_log.size(); j++)
+      if (mwr_log[j].addr == WB)
+        wb_idx = (int)j;
+    ok &= wb_idx >= 0 && msi > wb_idx;
+    ok &= host_mem.count(WB) && host_mem[WB] == (((seq0 + 1) << 32) | 0x1);
+    ok &= msi >= 0 && mwr_log[msi].dw0 == 0x55;
+    uint64_t q = 0;
+    send_mrd(0x1780, 0x74);
+    ok &= wait_cpld_any(0x74, &q) && q == 0x2020202020202020ULL;
+    printf("    record@%d MSI-X@%d record=0x%016lx\n", wb_idx, msi,
+           host_mem.count(WB) ? host_mem[WB] : 0);
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
+  }
+
+  // Test 21: wb_en=0 -> no record write (n-1 behaviour), seq still counts
+  printf("Test 21: write-back disabled\n");
+  {
+    bool ok = true;
+    const uint64_t WB = 0x1C0000080ULL;
+    host_mem.erase(WB);
+    send_mwr(0x0030, WB);
+    for (int i = 0; i < 5; i++)
+      tick();
+    uint64_t seq0 = 0, seq1 = 0, st = 0;
+    send_mrd(0x0038, 0x75);
+    ok &= wait_cpld_any(0x75, &seq0);
+    size_t log0 = mwr_log.size();
+    dma_start(0x1A0000000ULL, 0x1700, 32, 0x3); // C2H, no wb, no irq
+    for (int i = 0; i < 300; i++)
+      tick();
+    for (size_t j = log0; j < mwr_log.size(); j++)
+      ok &= mwr_log[j].addr != WB && !is_msi_addr(mwr_log[j].addr);
+    ok &= !host_mem.count(WB);
+    send_mrd(0x0008, 0x76);
+    ok &= wait_cpld_any(0x76, &st) && (st & 2);
+    send_mrd(0x0038, 0x77);
+    ok &= wait_cpld_any(0x77, &seq1) && seq1 == seq0 + 1;
+    if (ok) {
+      printf("  [OK] PASS\n");
+      pass++;
+    } else {
+      printf("  [X] FAIL\n");
+      fail++;
+    }
+  }
+
 done:
   printf("\n=== Results: %d passed, %d failed ===\n", pass, fail);
 

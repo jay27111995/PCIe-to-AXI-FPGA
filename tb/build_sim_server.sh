@@ -24,8 +24,12 @@ verilator --cc --exe -Wall -Wno-fatal --top-module axi_bridge_hw \
     ../rtl/tx_rl_adapter.sv \
     ../fpga/axi_bridge_hw.sv \
     sim_server.cpp \
-    -CFLAGS "-I../../host/lib -O2" \
+    -CFLAGS "-I../../host/lib -O2 -fno-strict-aliasing" \
     --Mdir "$OBJ"
+
+# -fno-strict-aliasing: GCC 8.5 (RHEL8 default) at -O2 miscompiles this
+# Verilator 5.024 model (it never leaves reset; UBSan-clean, fine with GCC 13
+# and at -O1). Harmless for newer compilers.
 
 # Build
 make -s -C "$OBJ" -f Vaxi_bridge_hw.mk

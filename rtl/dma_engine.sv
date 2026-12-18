@@ -5,12 +5,22 @@
 // Default burst: 8 beats = 64 bytes (1 cache line)
 //
 // Register Map (AXI slave):
-//   0x00: ctrl       - [0]=start, [1]=dir (0=H2C, 1=C2H), [2]=irq_en
+//   0x00: ctrl       - [0]=start, [1]=dir (0=H2C, 1=C2H), [2]=irq_en,
+//                      [3]=wb_en (completion write-back)
 //   0x08: status     - [0]=busy, [1]=done, [2]=error
 //   0x10: host_addr  - 64-bit host memory address
 //   0x18: local_addr - 32-bit local RAM address
 //   0x20: length     - bytes to transfer
 //   0x28: burst_len  - burst length in beats (1-16, default 8)
+//   0x30: wb_addr    - 64-bit host address of the completion record
+//   0x38: wb_seq     - completed transfers (read-only, wraps)
+//
+// Completion: when a transfer's data is done and wb_en is set, an 8-byte
+// record {seq[31:0], 30'b0, dir, 1'b1} (seq = wb_seq after this transfer)
+// is written to wb_addr through the host write port, i.e. behind the C2H
+// data MWrs (posted ordering). status.done and the MSI-X request (irq_en)
+// follow the record. busy stays set until the record is handed to the
+// bridge. With wb_en clear, done/irq timing is as before.
 //-----------------------------------------------------------------------------
 module dma_engine
   import rtile_pkg::*;
@@ -104,19 +114,35 @@ module dma_engine
   logic [63:0] host_addr;
   logic [31:0] local_addr, length_reg;
   logic [7:0]  burst_len_reg;  // Configurable burst length
+  logic [63:0] wb_addr;  // Completion record address
+  logic [31:0] wb_seq;  // Completed transfers
 
   wire start = ctrl_reg[0];
   wire dir = ctrl_reg[1];     // 0=H2C, 1=C2H
   wire irq_en = ctrl_reg[2];
+  wire wb_en = ctrl_reg[3];
 
   // Engine status
   logic h2c_busy, h2c_done;
   logic c2h_busy, c2h_done;
-  wire  busy = h2c_busy | c2h_busy;
-  wire  done = h2c_done | c2h_done;
+  wire eng_done = h2c_done | c2h_done;  // data moved (1-cycle pulse)
+
+  // Completion write-back state (see header)
+  typedef enum logic [1:0] {
+    CPL_IDLE,
+    CPL_AW,
+    CPL_W,
+    CPL_B
+  } cpl_state_e;
+  cpl_state_e cpl_state;
+  logic       cpl_wb_done;  // record handed to the bridge (pulse)
+
+  wire        busy = h2c_busy | c2h_busy | (cpl_state != CPL_IDLE);
+  // Transfer complete: data, plus the record when wb_en is set
+  wire        done = (eng_done && !wb_en) || cpl_wb_done;
 
   // Latch done status
-  logic done_latch;
+  logic       done_latch;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       done_latch <= 0;
@@ -138,6 +164,7 @@ module dma_engine
       local_addr <= 0;
       length_reg <= 0;
       burst_len_reg <= 8'(DEFAULT_BURST_LEN);
+      wb_addr <= 0;
       s_axi_awready <= 1;
       s_axi_wready <= 1;
       s_axi_bvalid <= 0;
@@ -154,6 +181,8 @@ module dma_engine
           8'h28:
           burst_len_reg <= (s_axi_wdata[7:0] == 0) ? 8'd1 :
                                             (s_axi_wdata[7:0] > 16) ? 8'd16 : s_axi_wdata[7:0];
+          8'h30: wb_addr <= s_axi_wdata;
+          default: ;
         endcase
         s_axi_awready <= 0;
         s_axi_wready  <= 0;
@@ -184,6 +213,8 @@ module dma_engine
           8'h18:   s_axi_rdata <= {32'b0, local_addr};
           8'h20:   s_axi_rdata <= {32'b0, length_reg};
           8'h28:   s_axi_rdata <= {56'b0, burst_len_reg};
+          8'h30:   s_axi_rdata <= wb_addr;
+          8'h38:   s_axi_rdata <= {32'b0, wb_seq};
           default: s_axi_rdata <= 64'hDEAD_DEAD;
         endcase
         s_axi_arready <= 0;
@@ -196,6 +227,84 @@ module dma_engine
       end
     end
   end
+
+  //=========================================================================
+  // Completion write-back: one 8-byte AXI write on the host port after the
+  // data. Same AW-then-W sequence as dma_c2h (the bridge registers AW first).
+  //=========================================================================
+  logic [63:0] wb_awaddr, wb_wdata;
+  logic wb_awvalid, wb_wvalid, wb_bready;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      cpl_state   <= CPL_IDLE;
+      cpl_wb_done <= 1'b0;
+      wb_awaddr   <= 0;
+      wb_wdata    <= 0;
+      wb_awvalid  <= 1'b0;
+      wb_wvalid   <= 1'b0;
+      wb_bready   <= 1'b0;
+      wb_seq      <= 0;
+    end else begin
+      cpl_wb_done <= 1'b0;
+      // Count at data completion, when the record value is fixed, so wb_seq
+      // is never behind a record the host can already see
+      if (eng_done) wb_seq <= wb_seq + 1;
+
+      case (cpl_state)
+        CPL_IDLE: begin
+          if (eng_done && wb_en) begin
+            wb_awaddr  <= wb_addr;
+            wb_wdata   <= {wb_seq + 32'd1, 30'b0, dir, 1'b1};
+            wb_awvalid <= 1'b1;
+            cpl_state  <= CPL_AW;
+          end
+        end
+        CPL_AW: begin
+          if (m_host_awready) begin
+            wb_awvalid <= 1'b0;
+            wb_wvalid  <= 1'b1;
+            cpl_state  <= CPL_W;
+          end
+        end
+        CPL_W: begin
+          if (m_host_wready) begin
+            wb_wvalid <= 1'b0;
+            wb_bready <= 1'b1;
+            cpl_state <= CPL_B;
+          end
+        end
+        CPL_B: begin
+          if (m_host_bvalid) begin
+            wb_bready   <= 1'b0;
+            cpl_wb_done <= 1'b1;
+            cpl_state   <= CPL_IDLE;
+          end
+        end
+        default: cpl_state <= CPL_IDLE;
+      endcase
+    end
+  end
+
+  // Host write port: C2H engine, or the record write while it is in flight
+  // (the engines are idle then: busy blocks a new start)
+  logic [63:0] c2h_awaddr, c2h_wdata;
+  logic [7:0] c2h_awlen, c2h_wstrb;
+  logic [2:0] c2h_awsize;
+  logic [1:0] c2h_awburst;
+  logic c2h_awvalid, c2h_wlast, c2h_wvalid, c2h_bready;
+  wire wb_sel = (cpl_state != CPL_IDLE);
+
+  assign m_host_awaddr  = wb_sel ? wb_awaddr : c2h_awaddr;
+  assign m_host_awlen   = wb_sel ? 8'd0 : c2h_awlen;
+  assign m_host_awsize  = wb_sel ? 3'd3 : c2h_awsize;
+  assign m_host_awburst = wb_sel ? 2'b01 : c2h_awburst;
+  assign m_host_awvalid = wb_sel ? wb_awvalid : c2h_awvalid;
+  assign m_host_wdata   = wb_sel ? wb_wdata : c2h_wdata;
+  assign m_host_wstrb   = wb_sel ? 8'hFF : c2h_wstrb;
+  assign m_host_wlast   = wb_sel ? 1'b1 : c2h_wlast;
+  assign m_host_wvalid  = wb_sel ? wb_wvalid : c2h_wvalid;
+  assign m_host_bready  = wb_sel ? wb_bready : c2h_bready;
 
   //=========================================================================
   // Interrupt Request
@@ -278,21 +387,21 @@ module dma_engine
       .m_local_rlast,
       .m_local_rvalid,
       .m_local_rready,
-      // Host write (AXI4)
-      .m_host_awaddr,
-      .m_host_awlen,
-      .m_host_awsize,
-      .m_host_awburst,
-      .m_host_awvalid,
-      .m_host_awready,
-      .m_host_wdata,
-      .m_host_wstrb,
-      .m_host_wlast,
-      .m_host_wvalid,
-      .m_host_wready,
+      // Host write (AXI4), muxed with the completion write-back
+      .m_host_awaddr(c2h_awaddr),
+      .m_host_awlen(c2h_awlen),
+      .m_host_awsize(c2h_awsize),
+      .m_host_awburst(c2h_awburst),
+      .m_host_awvalid(c2h_awvalid),
+      .m_host_awready(m_host_awready && !wb_sel),
+      .m_host_wdata(c2h_wdata),
+      .m_host_wstrb(c2h_wstrb),
+      .m_host_wlast(c2h_wlast),
+      .m_host_wvalid(c2h_wvalid),
+      .m_host_wready(m_host_wready && !wb_sel),
       .m_host_bresp,
-      .m_host_bvalid,
-      .m_host_bready
+      .m_host_bvalid(m_host_bvalid && !wb_sel),
+      .m_host_bready(c2h_bready)
   );
 
 endmodule

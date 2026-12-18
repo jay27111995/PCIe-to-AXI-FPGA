@@ -660,6 +660,19 @@ static uint64_t host_mmio_read(uint32_t addr, int len_dw = 2) {
   return v;
 }
 
+// Wait until the QW at iova differs from old (a DMA write landed)
+static bool host_mem_wait(uint64_t iova, uint64_t old, uint64_t timeout,
+                          uint64_t &at) {
+  uint64_t start = cycle;
+  auto val = [&]() { return host_mem.count(iova) ? host_mem[iova] : 0; };
+  while (val() == old && cycle - start < timeout)
+    tick();
+  if (val() == old)
+    return false;
+  at = cycle;
+  return true;
+}
+
 // Wait until an interrupt message reaches the host (or timeout)
 static bool host_irq_wait(uint64_t timeout, Irq &out) {
   uint64_t start = cycle;
@@ -702,6 +715,15 @@ static void handle_request(const SimRequest &req, SimResponse &resp) {
   case SIM_CMD_WRITE32:
     host_mmio_write(req.offset, req.data & 0xFFFFFFFFu, 1);
     break;
+  case SIM_CMD_MEM_WAIT: {
+    uint64_t at = 0;
+    if (host_mem_wait(iova, req.data,
+                      req.reserved[1] ? req.reserved[1] : 500000, at))
+      resp.data = at;
+    else
+      resp.status = SIM_ERR_TIMEOUT;
+    break;
+  }
   case SIM_CMD_IRQ_WAIT: {
     Irq irq;
     if (host_irq_wait(req.offset ? req.offset : 500000, irq)) {
