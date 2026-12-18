@@ -316,6 +316,184 @@ inline std::vector<std::string> check_request(const Tlp &t, const Limits &L) {
 }
 
 //-----------------------------------------------------------------------------
+// TX credits, IP side (UG-20316 4.3.1.2): the R-Tile is the sink of the
+// design's TLPs and grants credits per type (P, NP, CPL), header and data
+// separately. One header credit per TLP, one data credit per 16 B.
+//   Init: the IP asserts *crdt_init, the design acks (*crdt_init_ack), the
+//   IP asserts *crdt_update with *crdt_update_cnt (packed: header [t*2+:2],
+//   at most 3 per cycle; data [t*4+:4], at most 15 per cycle) until the
+//   grant is given, and drops *crdt_init at least 2 cycles after the last
+//   update. Infinite credits: one update with count 0 during init.
+//   Runtime: credits come back as *crdt_update after the IP has passed a TLP
+//   on (here: release_delay cycles after its SOP).
+// on_sop() checks each TLP the design starts against the credits the design
+// has been granted and returns a violation text if there were too few.
+//-----------------------------------------------------------------------------
+enum CreditType { CR_P = 0, CR_NP = 1, CR_CPL = 2 };
+
+inline int tlp_credit_type(const uint32_t hdr[4]) {
+  int fmt = (hdr[3] >> 29) & 7, type = (hdr[3] >> 24) & 0x1F;
+  if (type == 0x0A || type == 0x0B)
+    return CR_CPL; // Cpl, CplD, CplLk, CplDLk
+  if (type == 0 || type == 1)
+    return (fmt & 2) ? CR_P : CR_NP; // MWr P, MRd NP
+  return CR_P;                       // messages
+}
+inline int tlp_data_credits(const uint32_t hdr[4]) {
+  if (!((hdr[3] >> 29) & 2))
+    return 0;
+  int len = hdr[3] & 0x3FF;
+  if (len == 0)
+    len = 1024;
+  return (len + 3) / 4; // 16 B per credit
+}
+
+class TxCredits {
+public:
+  struct Grant {
+    bool infinite = true;
+    int hdr = 0, data = 0;
+  };
+  struct Pins {
+    uint8_t h_init = 0, h_upd = 0, d_init = 0, d_upd = 0;
+    uint32_t h_cnt = 0, d_cnt = 0;
+  };
+
+  TxCredits() : TxCredits(Grant(), Grant(), Grant(), 0) {}
+  TxCredits(Grant p, Grant np, Grant cpl, int release_delay)
+      : delay_(release_delay) {
+    Grant g[3] = {p, np, cpl};
+    for (int t = 0; t < 3; t++) {
+      k_[0][t].init(g[t].infinite, g[t].hdr);
+      k_[1][t].init(g[t].infinite, g[t].data);
+    }
+  }
+
+  // One cycle: given the design's init acks (as seen this cycle), return the
+  // pins to drive. Updates are counted as granted in the cycle they are
+  // driven.
+  Pins drive(uint8_t h_ack, uint8_t d_ack) {
+    now_++;
+    while (!rel_.empty() && rel_.front().due <= now_) {
+      Release r = rel_.front();
+      rel_.pop_front();
+      k_[0][r.type].pending += 1;
+      k_[1][r.type].pending += r.data;
+    }
+    Pins p;
+    for (int t = 0; t < 3; t++) {
+      uint32_t hc = 0, dc = 0;
+      bool hu = k_[0][t].step((h_ack >> t) & 1, 3, hc);
+      bool du = k_[1][t].step((d_ack >> t) & 1, 15, dc);
+      p.h_init |= (uint8_t)(k_[0][t].init_pin() << t);
+      p.d_init |= (uint8_t)(k_[1][t].init_pin() << t);
+      p.h_upd |= (uint8_t)(hu << t);
+      p.d_upd |= (uint8_t)(du << t);
+      p.h_cnt |= hc << (2 * t);
+      p.d_cnt |= dc << (4 * t);
+    }
+    return p;
+  }
+
+  // The design started a TLP with this header (SOP accepted by the IP)
+  std::string on_sop(const uint32_t hdr[4]) {
+    int t = tlp_credit_type(hdr), d = tlp_data_credits(hdr);
+    static const char *nm[3] = {"P", "NP", "CPL"};
+    Kind &h = k_[0][t], &dd = k_[1][t];
+    std::string v;
+    if (!h.done() || (d > 0 && !dd.done()))
+      v = std::string(nm[t]) + " TLP sent before TX credit init finished";
+    else if (!h.infinite && h.avail < 1)
+      v = std::string(nm[t]) + " TLP sent without a header credit";
+    else if (d > 0 && !dd.infinite && dd.avail < d)
+      v = std::string(nm[t]) + " TLP needs " + std::to_string(d) +
+          " data credits, " + std::to_string(dd.avail) + " available";
+    if (!h.infinite)
+      h.avail -= 1;
+    if (d > 0 && !dd.infinite)
+      dd.avail -= d;
+    if (!h.infinite || (d > 0 && !dd.infinite))
+      rel_.push_back({now_ + (uint64_t)delay_, t, dd.infinite ? 0 : d});
+    sent_[t]++;
+    return v;
+  }
+
+  bool init_done() const {
+    for (int k = 0; k < 2; k++)
+      for (int t = 0; t < 3; t++)
+        if (!k_[k][t].done())
+          return false;
+    return true;
+  }
+  long avail(int kind, int t) const { return k_[kind][t].avail; }
+  uint64_t sent(int t) const { return sent_[t]; }
+
+private:
+  struct Kind {
+    enum St { REQ, GRANT, HOLD, DONE } st = REQ;
+    bool infinite = true;
+    long to_grant = 0; // initial credits still to advertise
+    long avail = 0;    // credits the design holds (finite only)
+    long pending = 0;  // runtime releases not yet advertised
+    int hold = 0;
+    void init(bool inf, int n) {
+      st = REQ;
+      infinite = inf;
+      to_grant = inf ? 0 : n;
+      avail = pending = 0;
+      hold = 0;
+    }
+    bool done() const { return st == DONE; }
+    bool init_pin() const { return st != DONE; }
+    bool step(bool ack, int maxcnt, uint32_t &cnt) {
+      cnt = 0;
+      switch (st) {
+      case REQ:
+        if (ack)
+          st = GRANT;
+        return false;
+      case GRANT:
+        if (infinite) {
+          st = HOLD;
+          return true; // one update with count 0
+        } else {
+          long n = std::min<long>(to_grant, maxcnt);
+          to_grant -= n;
+          avail += n;
+          cnt = (uint32_t)n;
+          if (to_grant == 0)
+            st = HOLD;
+          return true;
+        }
+      case HOLD:
+        if (++hold >= 3) // init drops >= 2 cycles after the last update
+          st = DONE;
+        return false;
+      case DONE:
+        if (!infinite && pending > 0) {
+          long n = std::min<long>(pending, maxcnt);
+          pending -= n;
+          avail += n;
+          cnt = (uint32_t)n;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+  };
+  struct Release {
+    uint64_t due;
+    int type, data;
+  };
+  Kind k_[2][3]; // [0] header, [1] data; per type
+  std::deque<Release> rel_;
+  uint64_t now_ = 0;
+  int delay_;
+  uint64_t sent_[3] = {0, 0, 0};
+};
+
+//-----------------------------------------------------------------------------
 // Completion splitting (PCIe 6.0 2.3.1.1): sizes of the CplDs a completer
 // returns for a read of `bytes` at `addr`.
 //   - a request that does not cross an RCB boundary gets one CplD

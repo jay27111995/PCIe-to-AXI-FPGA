@@ -380,6 +380,114 @@ int main() {
           w.size() == 1 && w[0] == 128);
   }
 
+  // ---- TX credits (IP side) ----
+  {
+    printf("Test 8: TX credits, IP side (UG-20316 4.3.1.2)\n");
+    auto mk = [](int fmt, int type, int len) {
+      static uint32_t h[4];
+      h[3] = ((uint32_t)fmt << 29) | ((uint32_t)type << 24) | (len & 0x3FF);
+      h[2] = h[1] = h[0] = 0;
+      return h;
+    };
+    // Run the init handshake with a design that acks immediately; returns
+    // the credits the design would have counted from the update pins.
+    struct Seen {
+      long h[3] = {0, 0, 0}, d[3] = {0, 0, 0};
+      bool hinf[3] = {false, false, false}, dinf[3] = {false, false, false};
+      int max_h = 0, max_d = 0, last_upd = -1, init_low = -1;
+    };
+    auto run_init = [](TxCredits &c, Seen &s) {
+      uint8_t hack = 0, dack = 0;
+      for (int cyc = 0; cyc < 200; cyc++) {
+        TxCredits::Pins p = c.drive(hack, dack);
+        for (int t = 0; t < 3; t++) {
+          uint32_t hc = (p.h_cnt >> (2 * t)) & 3,
+                   dc = (p.d_cnt >> (4 * t)) & 15;
+          if ((p.h_upd >> t) & 1) {
+            if ((p.h_init >> t) & 1 && hc == 0)
+              s.hinf[t] = true;
+            s.h[t] += hc;
+            s.max_h = std::max(s.max_h, (int)hc);
+            s.last_upd = cyc;
+          }
+          if ((p.d_upd >> t) & 1) {
+            if ((p.d_init >> t) & 1 && dc == 0)
+              s.dinf[t] = true;
+            s.d[t] += dc;
+            s.max_d = std::max(s.max_d, (int)dc);
+            s.last_upd = cyc;
+          }
+        }
+        if (p.h_init == 0 && p.d_init == 0 && s.init_low < 0)
+          s.init_low = cyc;
+        hack = p.h_init; // ack while init is high
+        dack = p.d_init;
+      }
+    };
+
+    TxCredits::Grant inf, fin;
+    fin.infinite = false;
+    fin.hdr = 16;
+    fin.data = 100;
+    {
+      TxCredits c(inf, inf, inf, 10);
+      Seen s;
+      run_init(c, s);
+      check("credit init: infinite = one update of 0 per type, init done",
+            c.init_done() && s.hinf[0] && s.hinf[1] && s.hinf[2] && s.dinf[0] &&
+                s.dinf[1] && s.dinf[2]);
+      bool ok = true;
+      for (int i = 0; i < 1000; i++)
+        ok &= c.on_sop(mk(3, 0, 128)).empty(); // 512 B MWr
+      check("infinite credits never block (1000 x 512 B MWr)", ok);
+    }
+    {
+      TxCredits c(fin, fin, fin, 1000000);
+      Seen s;
+      run_init(c, s);
+      check("credit init: finite grant advertised in steps of <= 3 / 15",
+            c.init_done() && s.h[0] == 16 && s.d[0] == 100 && s.max_h <= 3 &&
+                s.max_d <= 15 && !s.hinf[0] && !s.dinf[0]);
+      check("init drops >= 2 cycles after the last update",
+            s.init_low >= s.last_upd + 2,
+            "last update " + std::to_string(s.last_upd) + ", init low " +
+                std::to_string(s.init_low));
+      // 100 data credits: three 512 B MWr (32 each) fit, the fourth does not
+      std::string v1 = c.on_sop(mk(3, 0, 128)), v2 = c.on_sop(mk(3, 0, 128)),
+                  v3 = c.on_sop(mk(3, 0, 128)), v4 = c.on_sop(mk(3, 0, 128));
+      check("512 B MWr = 32 data credits: 3 fit in 100, the 4th is flagged",
+            v1.empty() && v2.empty() && v3.empty() && !v4.empty(), v4);
+      // NP and CPL are counted separately
+      check("MRd uses NP credits, CplD uses CPL credits",
+            c.on_sop(mk(1, 0, 128)).empty() &&
+                c.on_sop(mk(2, 0x0A, 16)).empty());
+      check("data credit count: 1 DW = 1, 4 DW = 1, 5 DW = 2, 128 DW = 32",
+            tlp_data_credits(mk(2, 0, 1)) == 1 &&
+                tlp_data_credits(mk(2, 0, 4)) == 1 &&
+                tlp_data_credits(mk(2, 0, 5)) == 2 &&
+                tlp_data_credits(mk(2, 0, 128)) == 32 &&
+                tlp_data_credits(mk(1, 0, 128)) == 0);
+    }
+    {
+      // Released credits come back as runtime updates
+      TxCredits c(fin, fin, fin, 5);
+      Seen s;
+      run_init(c, s);
+      bool ok = true;
+      for (int i = 0; i < 50; i++) { // 50 x 512 B, credits for 3 at a time
+        ok &= c.on_sop(mk(3, 0, 128)).empty();
+        for (int k = 0; k < 20; k++)
+          c.drive(0, 0); // let the release come back
+      }
+      check("released credits are returned (50 x 512 B with room for 3)", ok);
+      check("a TLP before credit init is flagged", [&] {
+        TxCredits::Grant g;
+        TxCredits c2(g, g, g, 1);
+        return !c2.on_sop(mk(3, 0, 1)).empty();
+      }());
+    }
+  }
+
   printf("\n=== Results: %d passed, %d failed ===\n", pass, fail);
   return fail > 0 ? 1 : 0;
 }

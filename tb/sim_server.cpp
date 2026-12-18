@@ -72,6 +72,11 @@ struct Params {
                           // 1 = random RCB multiples, 2 = whole request
   bool crdt_count = true; // enforce RX credits granted by the DUT
   int tx_bp_pct = 0;      // % of cycles tx_st_ready is low (stress)
+  // TX credits granted by the R-Tile to the design (same grant for P, NP and
+  // CPL): 0 = infinite, else header / data credits, returned after
+  // tx_crdt_delay cycles
+  int tx_crdt_h = 0, tx_crdt_d = 0;
+  int tx_crdt_delay = 200;
   unsigned seed = 1;
 };
 static Params P;
@@ -108,6 +113,7 @@ static std::deque<Tlp> rx_q;         // at R-Tile, waiting for ready/credits
 // TX TLPs only on st0/st2
 static rtile::Packer rx_packer(rtile::RX_START_MASK, 3);
 static rtile::Reassembler tx_reasm(rtile::Reassembler::TX);
+static rtile::TxCredits tx_crdt;
 static rtile::Limits limits;
 
 //=============================================================================
@@ -145,7 +151,7 @@ struct Stats {
   uint64_t tx_tlps = 0, tx_violations = 0, tx_multi_seg = 0, rx_multi_seg = 0;
   uint64_t cto = 0, crdt_stall_cycles = 0;
   uint64_t dma_mrd = 0, dma_mwr = 0, bar_rd = 0, bar_wr = 0;
-  uint64_t tlp_rule = 0, cpl_err = 0, rcb = 0, irqs = 0;
+  uint64_t tlp_rule = 0, cpl_err = 0, rcb = 0, irqs = 0, tx_crdt = 0;
 } st;
 
 static void print_stats(const char *when) {
@@ -163,6 +169,9 @@ static void print_stats(const char *when) {
   printf("[SIM]   MSI-X messages: %lu   TLP RULE VIOLATIONS: %lu   BAD "
          "COMPLETIONS: %lu   RCB VIOLATIONS: %lu\n",
          st.irqs, st.tlp_rule, st.cpl_err, st.rcb);
+  printf("[SIM]   TX CREDIT VIOLATIONS: %lu   TX TLPs P/NP/CPL: %lu/%lu/%lu\n",
+         st.tx_crdt, tx_crdt.sent(rtile::CR_P), tx_crdt.sent(rtile::CR_NP),
+         tx_crdt.sent(rtile::CR_CPL));
 }
 
 // Report a protocol problem (always printed, first few of each kind)
@@ -258,10 +267,12 @@ static const char *crdt_str(const CrdtState &c) {
 // Signal plumbing for the 4 RX / TX segments of axi_bridge_hw
 //=============================================================================
 #define RX_SEG(n)                                                              \
-  {&dut->rx_st##n##_header_i[0], &dut->rx_st##n##_payload_i[0],                \
-   &dut->rx_st##n##_sop_i,       &dut->rx_st##n##_eop_i,                       \
-   &dut->rx_st##n##_hvalid_i,    &dut->rx_st##n##_dvalid_i,                    \
-   &dut->rx_st##n##_bar_i}
+  {                                                                            \
+    &dut->rx_st##n##_header_i[0], &dut->rx_st##n##_payload_i[0],               \
+        &dut->rx_st##n##_sop_i, &dut->rx_st##n##_eop_i,                        \
+        &dut->rx_st##n##_hvalid_i, &dut->rx_st##n##_dvalid_i,                  \
+        &dut->rx_st##n##_bar_i                                                 \
+  }
 struct RxSeg {
   uint32_t *hdr;
   uint32_t *data;
@@ -302,9 +313,11 @@ static uint32_t lcg();
 // TX segments of axi_bridge_hw (DUT -> R-Tile)
 //=============================================================================
 #define TX_SEG(n)                                                              \
-  {&dut->tx_st##n##_header_o[0], &dut->tx_st##n##_payload_o[0],                \
-   &dut->tx_st##n##_sop_o,       &dut->tx_st##n##_eop_o,                       \
-   &dut->tx_st##n##_hvalid_o,    &dut->tx_st##n##_dvalid_o}
+  {                                                                            \
+    &dut->tx_st##n##_header_o[0], &dut->tx_st##n##_payload_o[0],               \
+        &dut->tx_st##n##_sop_o, &dut->tx_st##n##_eop_o,                        \
+        &dut->tx_st##n##_hvalid_o, &dut->tx_st##n##_dvalid_o                   \
+  }
 struct TxSeg {
   const uint32_t *hdr;
   const uint32_t *data;
@@ -464,6 +477,13 @@ static void tx_sample() {
              cycle);
     return; // R-Tile would not accept this beat
   }
+  // TX credits: each TLP the IP accepts must have been covered by credits
+  for (int s = 0; s < rtile::NSEG; s++)
+    if (c[s].hvalid && c[s].sop) {
+      std::string v = tx_crdt.on_sop(c[s].hdr);
+      if (!v.empty())
+        violation(st.tx_crdt, ("TX CREDIT: " + v).c_str());
+    }
   tx_reasm.feed(c, allowed);
 
   for (const std::string &m : tx_reasm.violations)
@@ -472,6 +492,20 @@ static void tx_sample() {
   for (const rtile::Tlp &t : tx_reasm.done)
     process_tx_tlp(t);
   tx_reasm.done.clear();
+}
+
+//=============================================================================
+// TX credit pins (R-Tile -> design), from the IP-side credit model
+//=============================================================================
+static void drive_tx_credits() {
+  rtile::TxCredits::Pins p =
+      tx_crdt.drive(dut->tx_st_hcrdt_init_ack_o, dut->tx_st_dcrdt_init_ack_o);
+  dut->tx_st_hcrdt_init_i = p.h_init;
+  dut->tx_st_hcrdt_update_i = p.h_upd;
+  dut->tx_st_hcrdt_update_cnt_i = p.h_cnt;
+  dut->tx_st_dcrdt_init_i = p.d_init;
+  dut->tx_st_dcrdt_update_i = p.d_upd;
+  dut->tx_st_dcrdt_update_cnt_i = p.d_cnt;
 }
 
 //=============================================================================
@@ -498,6 +532,7 @@ static void tick() {
   // ---- Prepare inputs for edge 'cycle' ----
   // TX ready (optionally with random backpressure)
   bool txr = !(P.tx_bp_pct > 0 && (int)(lcg() % 100) < P.tx_bp_pct);
+  drive_tx_credits();
   dut->tx_st_ready_i = txr;
   tx_ready_hist[cycle % HIST] = txr;
 
@@ -583,6 +618,13 @@ static void reset() {
   rx_q.clear();
   rx_packer = rtile::Packer(rtile::RX_START_MASK, P.rx_segs);
   tx_reasm = rtile::Reassembler(rtile::Reassembler::TX);
+  {
+    rtile::TxCredits::Grant g;
+    g.infinite = (P.tx_crdt_h == 0);
+    g.hdr = P.tx_crdt_h;
+    g.data = P.tx_crdt_d;
+    tx_crdt = rtile::TxCredits(g, g, g, P.tx_crdt_delay);
+  }
   bar_reads.clear();
   host_mem.clear();
   irq_q.clear();
@@ -592,22 +634,11 @@ static void reset() {
     tick();
   dut->Rstn_i = 1;
 
-  // R-Tile TX credit init: assert init until acked, then grant credits
-  dut->tx_st_hcrdt_init_i = 0x7;
-  dut->tx_st_dcrdt_init_i = 0x7;
-  for (int i = 0; i < 100 && !(dut->tx_st_hcrdt_init_ack_o == 0x7 &&
-                               dut->tx_st_dcrdt_init_ack_o == 0x7);
-       i++)
+  // R-Tile TX credit init (UG-20316 4.3.1.2.2), driven by tx_crdt in tick()
+  for (int i = 0; i < 1000 && !tx_crdt.init_done(); i++)
     tick();
-  dut->tx_st_hcrdt_init_i = 0;
-  dut->tx_st_dcrdt_init_i = 0;
-  dut->tx_st_hcrdt_update_i = 0x7;
-  dut->tx_st_hcrdt_update_cnt_i = 63;
-  dut->tx_st_dcrdt_update_i = 0x7;
-  dut->tx_st_dcrdt_update_cnt_i = 4095;
-  tick();
-  dut->tx_st_hcrdt_update_i = 0;
-  dut->tx_st_dcrdt_update_i = 0;
+  if (!tx_crdt.init_done())
+    printf("[SIM] WARNING: TX credit init did not finish\n");
 
   // Let the DUT finish its RX credit init
   for (int i = 0; i < 100; i++)
@@ -818,6 +849,11 @@ static void usage(const char *p) {
   printf("  -cto N      BAR read timeout         (default %d cycles)\n", d.cto);
   printf("  -txbp PCT   TX backpressure percent  (default %d)\n", d.tx_bp_pct);
   printf("  -nocrdt     do not enforce RX credits\n");
+  printf("  -txcrdt H D TX credits per type granted by the R-Tile: H header,\n"
+         "              D data (16 B); default infinite\n");
+  printf(
+      "  -txcrdt_delay N  cycles until TX credits are returned (default %d)\n",
+      d.tx_crdt_delay);
 
   printf("  -ideal      old idealised model (rl=0, 1 seg, short latencies)\n");
 }
@@ -865,6 +901,11 @@ int main(int argc, char **argv) {
       num(P.tx_bp_pct);
     else if (!strcmp(argv[i], "-nocrdt"))
       P.crdt_count = false;
+    else if (!strcmp(argv[i], "-txcrdt")) {
+      num(P.tx_crdt_h);
+      num(P.tx_crdt_d);
+    } else if (!strcmp(argv[i], "-txcrdt_delay"))
+      num(P.tx_crdt_delay);
 
     else if (!strcmp(argv[i], "-ideal")) {
       P.rx_rl = 0;
@@ -903,6 +944,12 @@ int main(int argc, char **argv) {
          P.tx_bp_pct, P.crdt_count ? "enforced" : "off");
   printf("[SIM] mps=%d mrrs=%d rcb=%d cplsplit=%d seed=%u\n", P.mps, P.mrrs,
          P.rcb, P.cpl_split, P.seed);
+  if (P.tx_crdt_h)
+    printf("[SIM] TX credits per type: %d header, %d data, returned after %d "
+           "cycles\n",
+           P.tx_crdt_h, P.tx_crdt_d, P.tx_crdt_delay);
+  else
+    printf("[SIM] TX credits: infinite\n");
 
   signal(SIGINT, signal_handler);
   signal(SIGTERM, signal_handler);
