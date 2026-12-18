@@ -51,8 +51,10 @@ bool wait_dma_done(Bar &bar, int timeout_cycles = 10000) {
 // afterwards every byte in the range must hold the pattern and every byte
 // outside it the sentinel, so a TLP that writes too many bytes is caught.
 //=============================================================================
-#define DMA_BURST_LEN 0x28 // chunk size in beats (1-16)
-#define CTRL_ALIGN64 0x10  // ctrl[4]: first chunk ends on a 64 B boundary
+#define DMA_BURST_LEN 0x28   // chunk size in beats (1-64)
+#define DMA_CRDT_STATUS 0x40 // TX credits per type (read-only)
+#define DMA_CRDT_EARLY 0x48  // TLPs sent before TX credit init
+#define CTRL_ALIGN64 0x10    // ctrl[4]: first chunk ends on a 64 B boundary
 #define SENTINEL 0xEEEEEEEEEEEEEEEEULL
 
 static uint32_t test_offset() {
@@ -487,6 +489,7 @@ void usage(const char *prog) {
   printf("  c2h        Card-to-Host DMA test\n");
   printf("  latency    Measure FPGA→Host→FPGA DMA read latency\n");
   printf("  regs       Just test DMA register access\n");
+  printf("  credits    Show the TX credits the R-Tile granted (per type)\n");
   printf("  h2c_irq    H2C with MSI-X completion (timed, iterations)\n");
   printf("  c2h_irq    C2H with MSI-X completion (timed, iterations)\n");
   printf("  irq        Both, with MSI-X completion\n");
@@ -501,8 +504,8 @@ void usage(const char *prog) {
          "range\n");
   printf(
       "  DMA_TEST_OFFSET=N     byte offset on host and local side (h2c/c2h)\n");
-  printf("  DMA_TEST_BURST_LEN=N  max beats (8 B) per TLP, 1-16 (4 = 32 B "
-         "TLPs)\n");
+  printf("  DMA_TEST_BURST_LEN=N  max beats (8 B) per TLP, 1-64, default 64 "
+         "(4 = 32 B as v3, 16 = 128 B as v4)\n");
   printf("  DMA_TEST_ALIGN64=1    ctrl.align64: first TLP ends on 64 B\n");
   printf("Example: %s sim all 256\n", prog);
 }
@@ -739,7 +742,27 @@ static int run(int argc, char *argv[]) {
   if (test_offset())
     printf("offset %u (host and local)\n", test_offset());
 
-  if (strcmp(cmd, "regs") == 0) {
+  if (strcmp(cmd, "credits") == 0) {
+    // Per type t at bits [t*20 +: 20]: {done_h, done_d, inf_h, inf_d,
+    // header credits (6 bits, saturated), data credits (10 bits, saturated)}
+    uint64_t st = bar.read64(DMA_CRDT_STATUS);
+    uint64_t early = bar.read64(DMA_CRDT_EARLY) & 0xFFFF;
+    static const char *nm[3] = {"P  (MWr, MSI-X)", "NP (MRd)", "CPL (CplD)"};
+    printf("=== TX credits held by the design (granted by the R-Tile) ===\n");
+    printf("  raw 0x40 = 0x%016lx\n", st);
+    for (int t = 0; t < 3; t++) {
+      uint32_t f = (st >> (t * 20)) & 0xFFFFF;
+      bool dh = f >> 19 & 1, dd = f >> 18 & 1, ih = f >> 17 & 1,
+           id = f >> 16 & 1;
+      unsigned h = f >> 10 & 0x3F, d = f & 0x3FF;
+      printf("  %-16s init %s, header %s, data %s\n", nm[t],
+             (dh && dd) ? "done" : "NOT done",
+             ih ? "infinite" : std::to_string(h).c_str(),
+             id ? "infinite" : (std::to_string(d) + " x 16 B").c_str());
+    }
+    printf("  TLPs sent before credit init: %lu\n", early);
+    return 0;
+  } else if (strcmp(cmd, "regs") == 0) {
     printf("=== DMA Register Test ===\n");
     bar.write64(DMA_HOST_ADDR, 0x123456789ABCDEF0ULL);
     bar.write64(DMA_LOCAL_ADDR, 0x1234);

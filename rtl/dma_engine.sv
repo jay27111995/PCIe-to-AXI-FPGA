@@ -2,8 +2,8 @@
 // dma_engine_burst.sv - DMA controller with burst support
 //
 // Moves `length` bytes (1 .. 4096, byte-exact) between host memory and the
-// local RAM in chunks of up to burst_len beats (8 B each, default 16 =
-// 128 B). Each chunk is one host request (one MRd / MWr TLP of up to 128 B)
+// local RAM in chunks of up to burst_len beats (8 B each, default 64 =
+// 512 B). Each chunk is one host request (one MRd / MWr TLP of up to 512 B)
 // and one local AXI burst. A chunk never crosses a 4 KB host address
 // boundary (PCIe 6.0 2.2.7); with ctrl.align64 a chunk that starts inside a
 // 64 B block ends on the block boundary, so later chunks cover whole lines.
@@ -20,7 +20,7 @@
 //   0x10: host_addr  - 64-bit host memory address
 //   0x18: local_addr - 32-bit local RAM address
 //   0x20: length     - bytes to transfer
-//   0x28: burst_len  - chunk size in beats (1-16, default 16 = 128 B)
+//   0x28: burst_len  - chunk size in beats (1-64, default 64 = 512 B)
 //   0x30: wb_addr    - 64-bit host address of the completion record
 //   0x38: wb_seq     - completed transfers (read-only, wraps)
 //
@@ -35,7 +35,7 @@
 module dma_engine
   import rtile_pkg::*;
 #(
-    parameter int DEFAULT_BURST_LEN = 16  // 16 beats = 128 bytes = one TLP
+    parameter int DEFAULT_BURST_LEN = 64  // 64 beats = 512 bytes = one TLP
 ) (
     input logic clk,
     input logic rst_n,
@@ -114,7 +114,10 @@ module dma_engine
     output logic        m_host_rready,
 
     // Interrupt request
-    output logic irq_req
+    output logic irq_req,
+
+    // TX credit status from the bridge (read-only registers 0x40 / 0x48)
+    input logic [127:0] tx_crdt_status
 );
 
   //=========================================================================
@@ -197,7 +200,7 @@ module dma_engine
           8'h20: length_reg <= s_axi_wdata[31:0];
           8'h28:
           burst_len_reg <= (s_axi_wdata[7:0] == 0) ? 8'd1 :
-                                            (s_axi_wdata[7:0] > 16) ? 8'd16 : s_axi_wdata[7:0];
+                                            (s_axi_wdata[7:0] > 64) ? 8'd64 : s_axi_wdata[7:0];
           8'h30: wb_addr <= s_axi_wdata;
           default: ;
         endcase
@@ -232,6 +235,8 @@ module dma_engine
           8'h28:   s_axi_rdata <= {56'b0, burst_len_reg};
           8'h30:   s_axi_rdata <= wb_addr;
           8'h38:   s_axi_rdata <= {32'b0, wb_seq};
+          8'h40:   s_axi_rdata <= tx_crdt_status[63:0];  // TX credits per type
+          8'h48:   s_axi_rdata <= tx_crdt_status[127:64];  // TLPs before credit init
           default: s_axi_rdata <= 64'hDEAD_DEAD;
         endcase
         s_axi_arready <= 0;
@@ -448,20 +453,20 @@ endmodule
 module dma_chunk (
     input  logic [63:0] cur_host,    // 8-byte aligned
     input  logic [29:0] beats_left,
-    input  logic [ 7:0] burst_len,   // 1..16
+    input  logic [ 7:0] burst_len,   // 1..64
     input  logic        align64,
-    output logic [ 4:0] chunk        // 1..16
+    output logic [ 6:0] chunk        // 1..64
 );
   logic [9:0] to4k;  // beats to the next 4 KB boundary (1..512)
   logic [3:0] to64;  // beats to the next 64 B boundary (1..8)
-  logic [4:0] lim;
+  logic [6:0] lim;
   always_comb begin
     to4k = 10'd512 - {1'b0, cur_host[11:3]};
     to64 = 4'd8 - {1'b0, cur_host[5:3]};
-    lim  = (burst_len > 8'd16) ? 5'd16 : (burst_len == 8'd0) ? 5'd1 : burst_len[4:0];
-    if (beats_left < 30'(lim)) lim = beats_left[4:0];
-    if (to4k < 10'(lim)) lim = to4k[4:0];
-    if (align64 && cur_host[5:3] != 3'd0 && {1'b0, to64} < lim) lim = {1'b0, to64};
+    lim  = (burst_len > 8'd64) ? 7'd64 : (burst_len == 8'd0) ? 7'd1 : burst_len[6:0];
+    if (beats_left < 30'(lim)) lim = beats_left[6:0];
+    if (to4k < 10'(lim)) lim = to4k[6:0];
+    if (align64 && cur_host[5:3] != 3'd0 && 7'(to64) < lim) lim = 7'(to64);
     chunk = lim;
   end
 endmodule
@@ -482,7 +487,7 @@ module dma_h2c
     input  logic [63:0] host_addr,
     input  logic [31:0] local_addr,
     input  logic [31:0] length,      // bytes
-    input  logic [ 7:0] burst_len,   // beats per chunk (1-16)
+    input  logic [ 7:0] burst_len,   // beats per chunk (1-64)
     input  logic        align64,
     output logic        busy,
     output logic        done,
@@ -517,9 +522,9 @@ module dma_h2c
     output logic        m_local_bready
 );
 
-  logic [63:0] data_buf[16];
-  logic [3:0] buf_wr_ptr;
-  logic [4:0] buf_rd_ptr;
+  logic [63:0] data_buf[64];
+  logic [5:0] buf_wr_ptr;
+  logic [6:0] buf_rd_ptr;
 
   typedef enum logic [3:0] {
     IDLE,
@@ -536,8 +541,8 @@ module dma_h2c
   logic [63:0] cur_host;  // 8-byte aligned
   logic [31:0] cur_local;  // 8-byte aligned
   logic [29:0] beats_left;
-  logic [4:0] chunk, chunk_next;
-  logic [4:0] beats_to_read;
+  logic [6:0] chunk, chunk_next;
+  logic [6:0] beats_to_read;
   logic [7:0] first_strb, last_strb;
   logic first_pending;
 
@@ -610,7 +615,7 @@ module dma_h2c
         end
 
         RD_ADDR: begin
-          // One host read per chunk (one MRd of up to 128 B)
+          // One host read per chunk (one MRd of up to 512 B)
           m_host_araddr  <= cur_host;
           m_host_arlen   <= 8'(chunk) - 8'd1;
           m_host_arvalid <= 1;
@@ -627,7 +632,7 @@ module dma_h2c
             buf_wr_ptr <= buf_wr_ptr + 1;
             beats_to_read <= beats_to_read - 1;
             cur_host <= cur_host + 64'd8;
-            if (m_host_rlast || beats_to_read == 5'd1) begin
+            if (m_host_rlast || beats_to_read == 7'd1) begin
               m_host_rready <= 0;
               state <= WR_ADDR;
             end
@@ -642,11 +647,11 @@ module dma_h2c
             m_local_awvalid <= 0;
             m_local_wdata <= data_buf[0];
             m_local_wstrb <= dma_beat_strb(
-                first_pending, last_chunk, 5'd0, chunk, first_strb, last_strb
+                first_pending, last_chunk, 7'd0, chunk, first_strb, last_strb
             );
             m_local_wvalid <= 1;
-            m_local_wlast <= (chunk == 5'd1);
-            buf_rd_ptr <= 5'd1;
+            m_local_wlast <= (chunk == 7'd1);
+            buf_rd_ptr <= 7'd1;
             state <= WR_DATA;
           end
         end
@@ -660,12 +665,12 @@ module dma_h2c
               m_local_bready <= 1;
               state <= WR_RESP;
             end else begin
-              m_local_wdata <= data_buf[buf_rd_ptr[3:0]];
+              m_local_wdata <= data_buf[buf_rd_ptr[5:0]];
               m_local_wstrb <= dma_beat_strb(
                   1'b0, last_chunk, buf_rd_ptr, chunk, first_strb, last_strb
               );
-              m_local_wlast <= (buf_rd_ptr == chunk - 5'd1);
-              buf_rd_ptr <= buf_rd_ptr + 5'd1;
+              m_local_wlast <= (buf_rd_ptr == chunk - 7'd1);
+              buf_rd_ptr <= buf_rd_ptr + 7'd1;
             end
           end
         end
@@ -674,7 +679,7 @@ module dma_h2c
           if (m_local_bvalid && m_local_bready) begin
             m_local_bready <= 0;
             // cur_host was advanced per beat in RD_DATA
-            cur_local <= cur_local + {24'b0, chunk, 3'b000};
+            cur_local <= cur_local + {22'b0, chunk, 3'b000};
             if (last_chunk) state <= DONE_STATE;
             else begin
               beats_left <= beats_left - 30'(chunk);
@@ -696,7 +701,7 @@ endmodule
 //=============================================================================
 // C2H Engine: FPGA → Host
 // Per chunk: one local read burst, then one host write burst (one MWr TLP of
-// up to 128 B) with strobes on the transfer's first and last beat.
+// up to 512 B) with strobes on the transfer's first and last beat.
 //=============================================================================
 module dma_c2h
   import rtile_pkg::*;
@@ -743,9 +748,9 @@ module dma_c2h
     output logic        m_host_bready
 );
 
-  logic [63:0] data_buf[16];
-  logic [3:0] buf_wr_ptr;
-  logic [4:0] buf_rd_ptr;
+  logic [63:0] data_buf[64];
+  logic [5:0] buf_wr_ptr;
+  logic [6:0] buf_rd_ptr;
 
   typedef enum logic [3:0] {
     IDLE,
@@ -762,8 +767,8 @@ module dma_c2h
   logic [63:0] cur_host;  // 8-byte aligned
   logic [31:0] cur_local;  // 8-byte aligned
   logic [29:0] beats_left;
-  logic [4:0] chunk, chunk_next;
-  logic [4:0] beats_to_read;
+  logic [6:0] chunk, chunk_next;
+  logic [6:0] beats_to_read;
   logic [7:0] first_strb, last_strb;
   logic first_pending;
 
@@ -850,7 +855,7 @@ module dma_c2h
             data_buf[buf_wr_ptr] <= m_local_rdata;
             buf_wr_ptr <= buf_wr_ptr + 1;
             beats_to_read <= beats_to_read - 1;
-            if (m_local_rlast || beats_to_read == 5'd1) begin
+            if (m_local_rlast || beats_to_read == 7'd1) begin
               m_local_rready <= 0;
               state <= WR_ADDR;
             end
@@ -862,7 +867,7 @@ module dma_c2h
           m_host_awaddr  <= cur_host;
           m_host_awlen   <= 8'(chunk) - 8'd1;
           m_host_awvalid <= 1;
-          buf_rd_ptr     <= 5'd0;
+          buf_rd_ptr     <= 7'd0;
           state          <= WR_DATA_BURST;
         end
 
@@ -872,12 +877,12 @@ module dma_c2h
 
           if (!m_host_awvalid || m_host_awready) begin
             if (!m_host_wvalid) begin
-              m_host_wdata <= data_buf[buf_rd_ptr[3:0]];
+              m_host_wdata <= data_buf[buf_rd_ptr[5:0]];
               m_host_wstrb <= dma_beat_strb(
                   first_pending, last_chunk, buf_rd_ptr, chunk, first_strb, last_strb
               );
               m_host_wvalid <= 1;
-              m_host_wlast <= (buf_rd_ptr == chunk - 5'd1);
+              m_host_wlast <= (buf_rd_ptr == chunk - 7'd1);
             end
           end
 
@@ -889,21 +894,21 @@ module dma_c2h
               m_host_bready <= 1;
               state <= WR_RESP;
             end else begin
-              m_host_wdata <= data_buf[buf_rd_ptr[3:0]+4'd1];
+              m_host_wdata <= data_buf[buf_rd_ptr[5:0]+6'd1];
               m_host_wstrb <= dma_beat_strb(
-                  1'b0, last_chunk, buf_rd_ptr + 5'd1, chunk, first_strb, last_strb
+                  1'b0, last_chunk, buf_rd_ptr + 7'd1, chunk, first_strb, last_strb
               );
-              m_host_wlast <= (buf_rd_ptr + 5'd1 == chunk - 5'd1);
+              m_host_wlast <= (buf_rd_ptr + 7'd1 == chunk - 7'd1);
             end
-            buf_rd_ptr <= buf_rd_ptr + 5'd1;
+            buf_rd_ptr <= buf_rd_ptr + 7'd1;
           end
         end
 
         WR_RESP: begin
           if (m_host_bvalid && m_host_bready) begin
             m_host_bready <= 0;
-            cur_host <= cur_host + {56'b0, chunk, 3'b000};
-            cur_local <= cur_local + {24'b0, chunk, 3'b000};
+            cur_host <= cur_host + {54'b0, chunk, 3'b000};
+            cur_local <= cur_local + {22'b0, chunk, 3'b000};
             if (last_chunk) state <= DONE_STATE;
             else begin
               beats_left <= beats_left - 30'(chunk);

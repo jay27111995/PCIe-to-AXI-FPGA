@@ -86,12 +86,12 @@ package rtile_pkg;
   // DMA: byte strobe of beat k of the current chunk (first/last beat of the
   // transfer are partial)
   function automatic logic [7:0] dma_beat_strb(
-      input logic first_pending, input logic last_chunk, input logic [4:0] k,
-      input logic [4:0] chunk, input logic [7:0] first_strb, input logic [7:0] last_strb);
+      input logic first_pending, input logic last_chunk, input logic [6:0] k,
+      input logic [6:0] chunk, input logic [7:0] first_strb, input logic [7:0] last_strb);
     logic [7:0] st;
     st = 8'hFF;
-    if (first_pending && k == 5'd0) st = st & first_strb;
-    if (last_chunk && k == chunk - 5'd1) st = st & last_strb;
+    if (first_pending && k == 7'd0) st = st & first_strb;
+    if (last_chunk && k == chunk - 7'd1) st = st & last_strb;
     return st;
   endfunction
 

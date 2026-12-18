@@ -7,26 +7,29 @@
 // until it sees ready), which would present illegal beats whenever the R-Tile
 // deasserts ready.
 //
-//   core (valid/ready, RL 0) ─► [DEPTH-entry FIFO] ─► R-Tile (RL = 3)
+//   core (valid/ready, RL 0) ─► [DEPTH-beat FIFO] ─► R-Tile (RL = 3)
 //
-// Core side : one whole TLP per handshake: header + up to 1024 bits (32 DW,
-//             128 B) of payload. core_ready = FIFO not full.
-// R-Tile side: the TLP is presented in one cycle on segments st0..st3
-//             (UG-20316 4.3.1.4.1): header, SOP and hvalid on st0, data on
-//             st0..stN with dvalid, EOP on the segment that holds the last
-//             DW (N = ceil(len/8) - 1; st0 for TLPs without data). A TLP of
-//             at most 128 B always fits one cycle starting on st0, so valid
-//             can never drop between SOP and EOP. Presented in cycle k only
-//             if ready(k-RL) was high.
+// Core side : one 1024-bit beat per handshake (valid = hvalid | dvalid). A
+//             TLP is 1..4 beats: the first carries the header (hvalid, sop),
+//             the last has eop. Up to 128 DW (512 B) of payload.
+//             core_ready = FIFO not full.
+// R-Tile side: one beat per cycle on segments st0..st3 (UG-20316 4.3.1.4.1):
+//             header, SOP and hvalid on st0 of the first beat, data on
+//             st0..stN with dvalid, EOP on the segment that holds the last DW
+//             (st0 for TLPs without data). Every TLP starts on st0.
+//             Store and forward: a TLP is only started once all its beats are
+//             in the FIFO, so between SOP and EOP a beat is missing only when
+//             readyLatency forbids it (tx_st_ready was low), which the UG
+//             allows. A beat is presented in cycle k only if ready(k-RL).
 //-----------------------------------------------------------------------------
 module tx_rl_adapter #(
     parameter int RL    = 3,
-    parameter int DEPTH = 4
+    parameter int DEPTH = 8   // beats; >= 2 TLPs of 512 B
 ) (
     input logic clk,
     input logic rst_n,
 
-    // From core (one TLP per handshake)
+    // From core (one beat per handshake)
     input  logic          core_hvalid,
     input  logic          core_dvalid,
     input  logic          core_sop,
@@ -45,49 +48,63 @@ module tx_rl_adapter #(
     output logic [  3:0][255:0] tx_data     // per segment
 );
 
-  // Entry: {nseg_data[2:0], data, hdr}; nseg_data = data segments (0..4)
-  localparam int EW = 128 + 1024 + 3;
+  // Entry: {sop, eop, nseg[2:0], data, hdr}; nseg = data segments of this
+  // beat (0..4; 0 = no data)
+  localparam int EW = 128 + 1024 + 3 + 2;
   localparam int AW = $clog2(DEPTH);
 
   initial begin
     if (RL < 2) $error("tx_rl_adapter: RL must be >= 2");
   end
 
-  // Data segments of a TLP, from its header: ceil(Length / 8 DW), 0 without
-  // data. Length is at most 32 DW here (core contract).
-  function automatic logic [2:0] data_segs(input logic [127:0] h, input logic dv);
-    logic [9:0] len;
-    len = h[105:96];
-    if (!dv || !h[126]) return 3'd0;  // no payload (Fmt[1] = 0)
-    return 3'((len + 10'd7) >> 3);
-  endfunction
-
   logic [EW-1:0] mem[DEPTH];
+  // Copy of the per-beat flags {sop, eop, nseg} in registers (timing): send
+  // and the read pointer must not wait for the RAM output
+  (* ramstyle = "logic" *) logic [4:0] flg[DEPTH];
   logic [AW-1:0] wptr, rptr;
-  logic [AW:0] count;
+  logic [AW:0] count;  // beats in the FIFO
+  logic [AW:0] tlps;  // complete TLPs (eop written) not yet started
+  logic in_tlp;  // a TLP is being presented (SOP sent, EOP not yet)
 
   // ready history: rdy_d[i] = tx_ready (i+1) cycles before the current cycle
   logic [RL-2:0] rdy_d;
 
-  wire push = core_hvalid && core_ready;
-  // At this edge we decide what is presented in the next cycle k = c+1,
-  // where c is the current cycle. Legal only if ready was high in cycle
-  // k-RL = c+1-RL, which is rdy_d[RL-2].
-  wire send = (count != '0) && rdy_d[RL-2];
+  // Data segments per beat: the TLP's DWs still to place, from its header
+  logic [7:0] dw_left;  // DWs of the current core TLP not yet pushed
+  wire [9:0] hdr_len = core_hdr[105:96];
+  wire hdr_data = core_hdr[126];  // Fmt[1]: TLP has a payload
+  // DWs of this TLP left at this beat (the first beat starts the count)
+  wire [9:0] beat_left = (core_hvalid && core_sop) ?
+      ((core_dvalid && hdr_data) ? ((hdr_len == 10'd0) ? 10'd1023 : hdr_len) : 10'd0) :
+      {2'b0, dw_left};
+  wire [2:0] beat_nseg = (beat_left >= 10'd32) ? 3'd4 : 3'((beat_left + 10'd7) >> 3);
+
+  wire push = (core_hvalid || core_dvalid) && core_ready;
+  wire head_sop = flg[rptr][4];
+  wire head_eop = flg[rptr][3];
+  wire [2:0] head_nseg = flg[rptr][2:0];
+  // At this edge we decide what is presented in the next cycle k = c+1.
+  // Legal only if ready was high in cycle k-RL = c+1-RL (rdy_d[RL-2]).
+  // A TLP is started only when it is completely buffered.
+  wire send = (count != '0) && rdy_d[RL-2] && (in_tlp || (head_sop && tlps != '0));
 
   assign core_ready = (count != (AW + 1)'(DEPTH));
 
   always_ff @(posedge clk) begin
-    if (push) mem[wptr] <= {data_segs(core_hdr, core_dvalid), core_data, core_hdr};
+    if (push) begin
+      mem[wptr] <= {core_sop && core_hvalid, core_eop, beat_nseg, core_data, core_hdr};
+      flg[wptr] <= {core_sop && core_hvalid, core_eop, beat_nseg};
+    end
   end
-
-  wire [2:0] head_nseg = mem[rptr][EW-1-:3];
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       wptr <= '0;
       rptr <= '0;
       count <= '0;
+      tlps <= '0;
+      in_tlp <= 1'b0;
+      dw_left <= '0;
       rdy_d <= '0;
       tx_hvalid <= 1'b0;
       tx_sop <= 1'b0;
@@ -95,16 +112,23 @@ module tx_rl_adapter #(
       tx_eop <= '0;
     end else begin
       rdy_d <= (RL - 1)'({rdy_d, tx_ready});  // shift in, drop oldest
-      if (push) wptr <= wptr + 1'b1;
+      if (push) begin
+        wptr <= wptr + 1'b1;
+        dw_left <= (beat_left > 10'd32) ? 8'(beat_left - 10'd32) : 8'd0;
+      end
       if (send) rptr <= rptr + 1'b1;
       count <= count + (AW + 1)'(push) - (AW + 1)'(send);
+      tlps  <= tlps + (AW + 1)'(push && core_eop) - (AW + 1)'(send && head_sop);
+      if (send) in_tlp <= !head_eop;
 
-      tx_hvalid <= send;
-      tx_sop <= send;
+      tx_hvalid <= send && head_sop;
+      tx_sop <= send && head_sop;
       for (int s = 0; s < 4; s++) begin
         tx_dvalid[s] <= send && (3'(s) < head_nseg);
-        // EOP on the last data segment; st0 for a TLP without data
-        tx_eop[s] <= send && ((head_nseg == 3'd0) ? (s == 0) : (3'(s) == head_nseg - 3'd1));
+        // EOP on the last data segment of the last beat; st0 for a TLP
+        // without data
+        tx_eop[s] <= send && head_eop &&
+            ((head_nseg == 3'd0) ? (s == 0) : (3'(s) == head_nseg - 3'd1));
       end
     end
   end

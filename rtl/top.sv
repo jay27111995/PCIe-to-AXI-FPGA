@@ -137,6 +137,7 @@ module top
   logic [            63:0] msix_addr_i;
   logic [            31:0] msix_data_i;
   logic                    dma_irq_req;
+  logic [           127:0] tx_crdt_status;  // bridge -> DMA debug registers
   logic [MSIX_NUM_VEC-1:0] msix_pending;
 
   //=========================================================================
@@ -265,7 +266,8 @@ module top
       .msix_valid(msix_valid_i),
       .msix_ready(msix_ready_i),
       .msix_addr(msix_addr_i),
-      .msix_data(msix_data_i)
+      .msix_data(msix_data_i),
+      .tx_crdt_status
   );
 
   //=========================================================================
@@ -689,7 +691,8 @@ module top
       .m_host_rvalid(dma_host_rvalid),
       .m_host_rready(dma_host_rready),
       // IRQ
-      .irq_req(dma_irq_req)
+      .irq_req(dma_irq_req),
+      .tx_crdt_status
   );
 
   //=========================================================================

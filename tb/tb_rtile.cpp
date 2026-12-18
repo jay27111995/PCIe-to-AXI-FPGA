@@ -55,7 +55,18 @@ std::vector<MrdLog> mrd_log;
 // TLP rule violations in what the DUT sends (rtile::check_request)
 std::vector<std::string> tlp_violations;
 static rtile::Limits tb_limits;        // MPS / MRRS 512, RCB 64 (this host)
-static const int DESIGN_MAX_TLP = 128; // our TLPs are at most 128 B
+static const int DESIGN_MAX_TLP = 512; // our TLPs are at most 512 B (MPS)
+
+// TX credits granted to the DUT (R-Tile side model, UG-20316 4.3.1.2) and
+// TX backpressure: tx_st_ready is low in tx_bp_pct % of the cycles
+static rtile::TxCredits tx_crdt;
+std::vector<std::string> crdt_violations;
+int tx_bp_pct = 0;
+// TX beats are assembled into TLPs (a TLP is 1..4 beats of 1024 bits)
+static rtile::Tlp tx_cur;
+static bool tx_in_tlp = false;
+uint64_t tx_multi_beat = 0; // TLPs of more than one beat
+int dbg_tx = 0;             // > 0: print TX SOPs and credit pins (count down)
 
 // x86 MSI window: MWr to 0xFEExxxxx is an interrupt message, not memory
 static bool is_msi_addr(uint64_t a) { return (a >> 20) == 0xFEE; }
@@ -93,22 +104,17 @@ static void queue_completions(uint8_t tag, uint64_t addr, int bytes) {
   }
 }
 
-// One TLP the DUT transmitted (top's TX port: one TLP per cycle, up to 1024
-// bits of payload)
-static void handle_tx_tlp() {
-  rtile::Tlp t;
-  for (int i = 0; i < 4; i++)
-    t.hdr[i] = dut->tx_st_hdr[i];
-  if (t.has_data())
-    for (int i = 0; i < t.len_dw() && i < 32; i++)
-      t.payload.push_back(dut->tx_st_data[i]);
+// One TLP the DUT transmitted (assembled from its TX beats)
+static void handle_tx_tlp(rtile::Tlp t) {
+  if (t.has_data() && (int)t.payload.size() > t.len_dw())
+    t.payload.resize(t.len_dw());
   if (!t.is_mem())
     return; // completions for BAR reads are checked by the tests
   for (const std::string &m : rtile::check_request(t, tb_limits))
     tlp_violations.push_back(m);
   if (t.len_dw() * 4 > DESIGN_MAX_TLP)
-    tlp_violations.push_back(
-        "TLP over 128 B: " + std::to_string(t.len_dw() * 4) + " B");
+    tlp_violations.push_back("TLP over " + std::to_string(DESIGN_MAX_TLP) +
+                             " B: " + std::to_string(t.len_dw() * 4) + " B");
   uint64_t addr = t.addr();
   if (!t.has_data()) { // MRd from the DMA
     uint8_t tag = (t.hdr[2] >> 8) & 0xFF;
@@ -133,12 +139,67 @@ static void drive_rx(const RxBeat &b) {
   dut->rx_st_dvalid = b.dvalid;
 }
 
+// Accept the TX beat presented this cycle (valid && ready at the edge)
+static void tx_accept() {
+  if (!(dut->tx_st_hvalid || dut->tx_st_dvalid) || !dut->tx_st_ready)
+    return;
+  bool sop = dut->tx_st_hvalid && dut->tx_st_sop;
+  if (sop) {
+    if (tx_in_tlp)
+      tlp_violations.push_back("TX: SOP while a TLP is in progress");
+    tx_cur = rtile::Tlp();
+    for (int i = 0; i < 4; i++)
+      tx_cur.hdr[i] = dut->tx_st_hdr[i];
+    if (dbg_tx > 0) {
+      dbg_tx--;
+      printf(
+          "      [%d] TX SOP type=%d len=%d crdt P h/d %ld/%ld NP %ld/%ld CPL "
+          "%ld/%ld\n",
+          cycle, rtile::tlp_credit_type(tx_cur.hdr), tx_cur.len_dw(),
+          tx_crdt.avail(0, 0), tx_crdt.avail(1, 0), tx_crdt.avail(0, 1),
+          tx_crdt.avail(1, 1), tx_crdt.avail(0, 2), tx_crdt.avail(1, 2));
+    }
+    std::string v = tx_crdt.on_sop(tx_cur.hdr);
+    if (!v.empty())
+      crdt_violations.push_back(v);
+    tx_in_tlp = true;
+  } else if (!tx_in_tlp) {
+    tlp_violations.push_back("TX: data beat with no TLP in progress");
+    return;
+  } else {
+    tx_multi_beat += tx_cur.payload.size() == 32 ? 1 : 0;
+  }
+  if (dut->tx_st_dvalid && tx_cur.has_data())
+    for (int i = 0; i < 32; i++)
+      tx_cur.payload.push_back(dut->tx_st_data[i]);
+  if (dut->tx_st_eop) {
+    tx_in_tlp = false;
+    handle_tx_tlp(tx_cur);
+  }
+}
+
 void tick() {
   // HIP side of the RX credit init handshake: ack init (R-Tile protocol)
   dut->rx_hcrdt_init_ack = dut->rx_hcrdt_init;
   dut->rx_dcrdt_init_ack = dut->rx_dcrdt_init;
+  // HIP side of TX credits and TX ready
+  {
+    rtile::TxCredits::Pins p =
+        tx_crdt.drive(dut->tx_hcrdt_init_ack, dut->tx_dcrdt_init_ack);
+    dut->tx_hcrdt_init = p.h_init;
+    dut->tx_hcrdt_update = p.h_upd;
+    dut->tx_hcrdt_update_cnt = p.h_cnt;
+    dut->tx_dcrdt_init = p.d_init;
+    dut->tx_dcrdt_update = p.d_upd;
+    dut->tx_dcrdt_update_cnt = p.d_cnt;
+    if (dbg_tx > 0 && (p.h_init || p.d_init || p.h_upd || p.d_upd))
+      printf("      [%d] pins init h/d %x/%x upd h/d %x/%x cnt h/d %x/%x\n",
+             cycle, p.h_init, p.d_init, p.h_upd, p.d_upd, p.h_cnt, p.d_cnt);
+    dut->tx_st_ready = !(tx_bp_pct > 0 && (int)(tb_rand() % 100) < tx_bp_pct);
+  }
   dut->clk = 0;
   dut->eval();
+  tx_accept();
   if (trace)
     trace->dump(cycle * 10);
   dut->clk = 1;
@@ -146,9 +207,6 @@ void tick() {
   if (trace)
     trace->dump(cycle * 10 + 5);
   cycle++;
-
-  if (dut->tx_st_hvalid && dut->tx_st_sop)
-    handle_tx_tlp();
 
   // Present the next completion beat only when the bridge accepts it
   if (!rx_beats.empty() && dut->rx_st_ready) {
@@ -405,21 +463,12 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 50; i++)
     tick();
 
-  // Credits
-  dut->tx_hcrdt_init = 0b111;
-  dut->tx_dcrdt_init = 0b111;
-  tick();
-  for (int i = 0; i < 10; i++) {
-    dut->tx_hcrdt_update = 0b111;
-    dut->tx_hcrdt_update_cnt = 50;
-    dut->tx_dcrdt_update = 0b111;
-    dut->tx_dcrdt_update_cnt = 500;
+  // TX credits: the R-Tile side model runs the init handshake in tick()
+  // (infinite credits; test 30 uses finite ones)
+  for (int i = 0; i < 200 && !tx_crdt.init_done(); i++)
     tick();
-  }
-  dut->tx_hcrdt_update = 0;
-  dut->tx_dcrdt_update = 0;
-  dut->tx_hcrdt_init = 0;
-  dut->tx_dcrdt_init = 0;
+  if (!tx_crdt.init_done())
+    printf("WARNING: TX credit init did not finish\n");
 
   int pass = 0, fail = 0;
   printf("=== PCIe-to-AXI Bridge + DMA Testbench ===\n");
@@ -1141,7 +1190,7 @@ test13:
       else
         data_before++;
     }
-    ok &= data_before == 2; // 256 B = 2 x 128 B MWr
+    ok &= data_before == 1; // 256 B = one MWr (TLPs up to 512 B)
     for (int q = 0; q < 32; q++)
       ok &= host_mem[0x1A0000000ULL + q * 8] == (0x1919000000000000ULL | q);
     uint64_t seq1 = 0, st = 0;
@@ -1237,7 +1286,7 @@ test13:
     // Variable-length TLPs, byte-exact DMA (docs/variable-tlp.md)
     //=========================================================================
     // Guard bytes around every range must stay untouched; every TLP the DUT
-    // sends is checked (MPS, 4 KB, byte enables, <= 128 B).
+    // sends is checked (MPS, 4 KB, byte enables, <= 512 B, TX credits).
     auto host_put = [](uint64_t a, uint8_t v) {
       uint64_t &q = host_mem[a & ~7ULL];
       int sh = (int)(a & 7) * 8;
@@ -1254,7 +1303,8 @@ test13:
         qtag = 0x90;
       CplInfo ci;
       send_mrd(addr, tag);
-      if (!wait_cpl_info(tag, ci, 100))
+      // long enough for a CplD that waits for CPL credits (test 30)
+      if (!wait_cpl_info(tag, ci, 3000))
         return 0xBAD0BAD0BAD0BAD0ULL;
       return ((uint64_t)ci.dw[1] << 32) | ci.dw[0];
     };
@@ -1279,10 +1329,13 @@ test13:
       return 0;
     };
     auto check_tlps = [&](const char *what) {
-      bool ok = tlp_violations.empty();
+      bool ok = tlp_violations.empty() && crdt_violations.empty();
       for (size_t i = 0; i < tlp_violations.size() && i < 5; i++)
         printf("    TLP RULE (%s): %s\n", what, tlp_violations[i].c_str());
+      for (size_t i = 0; i < crdt_violations.size() && i < 5; i++)
+        printf("    TX CREDIT (%s): %s\n", what, crdt_violations[i].c_str());
       tlp_violations.clear();
+      crdt_violations.clear();
       return ok;
     };
     static uint32_t pat_seed = 0;
@@ -1376,18 +1429,18 @@ test13:
       int runs = 0;
       struct {
         uint32_t len, off;
-      } cases[] = {{1, 0},  {3, 0},   {4, 0},   {8, 0},   {70, 0},
-                   {72, 0}, {128, 0}, {1, 5},   {3, 1},   {13, 3},
-                   {70, 6}, {130, 2}, {255, 7}, {4096, 0}};
+      } cases[] = {{1, 0},   {3, 0},   {4, 0},   {8, 0},    {70, 0},  {72, 0},
+                   {128, 0}, {1, 5},   {3, 1},   {13, 3},   {70, 6},  {130, 2},
+                   {255, 7}, {512, 0}, {513, 1}, {1000, 5}, {4096, 0}};
       for (auto &c : cases) {
         uint64_t h = 0x1B0000000ULL + 0x200 + c.off;
         uint32_t l = (c.len == 4096) ? 0x1000 : 0x1200 + c.off;
         size_t mw0 = mwr_log.size(), mr0 = mrd_log.size();
         std::string why;
         bool r = xfer(c2h, h, l, c.len, 0, why);
-        // TLP count: ceil(beats / 16) host requests
+        // TLP count: ceil(beats / 64) host requests (512 B TLPs)
         int beats = (int)((c.off + c.len + 7) / 8);
-        int exp_tlps = (beats + 15) / 16;
+        int exp_tlps = (beats + 63) / 64;
         int got_tlps =
             c2h ? (int)(mwr_log.size() - mw0) : (int)(mrd_log.size() - mr0);
         if (r && got_tlps != exp_tlps) {
@@ -1495,6 +1548,20 @@ test13:
           ok &= r;
         }
       }
+      // Host start not 64 B aligned (8 / 24 / 40 B into a block, plus a byte
+      // offset): the first CplD ends at the RCB after 7 / 5 / 3 QWs, so later
+      // CplD beats land at buffer positions that are not a multiple of 4
+      for (int pol = 0; pol <= 2; pol++) {
+        cpl_policy = pol;
+        for (int q : {8, 24, 40}) {
+          std::string why;
+          bool r = xfer(false, 0x1B0001000ULL + q + 3, 0x1100 + q + 3, 777, 0, why);
+          r &= check_tlps("split, unaligned start");
+          if (!r)
+            printf("    policy %d start +%d: %s\n", pol, q + 3, why.c_str());
+          ok &= r;
+        }
+      }
       cpl_policy = 0;
       if (ok) {
         printf("  [OK] PASS\n");
@@ -1515,12 +1582,11 @@ test13:
       std::vector<int> lens;
       for (size_t i = mw0; i < mwr_log.size(); i++)
         lens.push_back(mwr_log[i].len_dw * 4);
-      ok &=
-          lens.size() == 3 && lens[0] == 32 && lens[1] == 128 && lens[2] == 96;
+      ok &= lens.size() == 2 && lens[0] == 32 && lens[1] == 224;
       ok &= mwr_log.size() > mw0 + 1 && (mwr_log[mw0 + 1].addr & 63) == 0;
       size_t mw1 = mwr_log.size();
       ok &= xfer(true, 0x1B0000020ULL, 0x1220, 256, 0, why); // without align64
-      ok &= (mwr_log.size() - mw1) == 2;
+      ok &= (mwr_log.size() - mw1) == 1;
       ok &= check_tlps("align64");
       printf("    align64 MWr sizes:");
       for (int x : lens)
@@ -1528,6 +1594,163 @@ test13:
       printf(" B; without: %zu MWr\n", mwr_log.size() - mw1);
       if (ok) {
         printf("  [OK] PASS\n");
+        pass++;
+      } else {
+        printf("  [X] FAIL (%s)\n", why.c_str());
+        fail++;
+      }
+    }
+
+    // Test 28: 512 B TLPs (multi-beat TX) and burst_len
+    printf("Test 28: 512 B TLPs and burst_len\n");
+    {
+      bool ok = true;
+      std::string why;
+      for (int dir = 0; dir < 2; dir++) {
+        bool c2h = dir == 1;
+        size_t mw0 = mwr_log.size(), mr0 = mrd_log.size();
+        uint64_t mb0 = tx_multi_beat;
+        bool r = xfer(c2h, 0x1D0000000ULL, 0x1000, 4096, 0, why);
+        std::vector<int> lens;
+        if (c2h)
+          for (size_t i = mw0; i < mwr_log.size(); i++)
+            lens.push_back(mwr_log[i].len_dw * 4);
+        else
+          for (size_t i = mr0; i < mrd_log.size(); i++)
+            lens.push_back(mrd_log[i].bytes);
+        bool all512 = lens.size() == 8;
+        for (int x : lens)
+          all512 &= x == 512;
+        r &= all512 && check_tlps("512");
+        if (c2h)
+          r &= tx_multi_beat - mb0 == 8; // every 512 B MWr is 4 beats
+        printf(
+            "    %s 4 KB: %zu TLPs of %d B%s\n", c2h ? "C2H" : "H2C",
+            lens.size(), lens.empty() ? 0 : lens[0],
+            c2h ? (", " + std::to_string(tx_multi_beat - mb0) + " multi-beat")
+                      .c_str()
+                : "");
+        ok &= r;
+      }
+      // burst_len caps the TLP size; 100 is clamped to 64
+      for (int bl : {4, 16, 33, 64, 100}) {
+        send_mwr(0x0028, bl);
+        for (int i = 0; i < 5; i++)
+          tick();
+        int eff = bl > 64 ? 64 : bl;
+        uint64_t rb = bar_read(0x0028);
+        for (int dir = 0; dir < 2; dir++) {
+          bool c2h = dir == 1;
+          size_t mw0 = mwr_log.size(), mr0 = mrd_log.size();
+          bool r = xfer(c2h, 0x1D0000100ULL + 5, 0x1105, 1000, 0, why);
+          int beats = (5 + 1000 + 7) / 8, exp_n = (beats + eff - 1) / eff;
+          int n = 0, maxb = 0;
+          if (c2h)
+            for (size_t i = mw0; i < mwr_log.size(); i++, n++)
+              maxb = std::max(maxb, (int)mwr_log[i].len_dw * 4);
+          else
+            for (size_t i = mr0; i < mrd_log.size(); i++, n++)
+              maxb = std::max(maxb, mrd_log[i].bytes);
+          r &= rb == (uint64_t)eff && n == exp_n && maxb <= eff * 8 &&
+               check_tlps("burst_len");
+          if (!r)
+            printf("    burst_len %d (reads %lu) %s: %d TLPs (exp %d), max %d "
+                   "B %s\n",
+                   bl, (unsigned long)rb, c2h ? "C2H" : "H2C", n, exp_n, maxb,
+                   why.c_str());
+          ok &= r;
+        }
+      }
+      send_mwr(0x0028, 64);
+      for (int i = 0; i < 5; i++)
+        tick();
+      if (ok) {
+        printf("  [OK] PASS\n");
+        pass++;
+      } else {
+        printf("  [X] FAIL\n");
+        fail++;
+      }
+    }
+
+    // Test 29: TX backpressure inside multi-beat TLPs
+    printf("Test 29: TX backpressure (tx_st_ready low 40%% of cycles)\n");
+    {
+      bool ok = true;
+      std::string why;
+      tx_bp_pct = 40;
+      uint64_t mb0 = tx_multi_beat;
+      ok &= xfer(true, 0x1D0000000ULL, 0x1000, 4096, 0, why);
+      ok &= xfer(false, 0x1D0001000ULL + 3, 0x1003, 2000, 0, why);
+      ok &= xfer(true, 0x1D0002000ULL + 7, 0x1407, 1001, 0, why);
+      ok &= check_tlps("backpressure");
+      tx_bp_pct = 0;
+      ok &= tx_multi_beat > mb0;
+      if (ok) {
+        printf("  [OK] PASS (%lu multi-beat TLPs under backpressure)\n",
+               (unsigned long)(tx_multi_beat - mb0));
+        pass++;
+      } else {
+        printf("  [X] FAIL (%s)\n", why.c_str());
+        fail++;
+      }
+    }
+
+    // Test 30: finite TX credits (re-init), status register 0x40
+    printf("Test 30: finite TX credits\n");
+    {
+      bool ok = true;
+      std::string why;
+      auto reinit = [&](rtile::TxCredits::Grant p, rtile::TxCredits::Grant np,
+                        rtile::TxCredits::Grant cpl, int delay) {
+        for (int i = 0; i < 200; i++)
+          tick(); // idle
+        tx_crdt = rtile::TxCredits(p, np, cpl, delay);
+        for (int i = 0; i < 500 && !tx_crdt.init_done(); i++)
+          tick();
+        for (int i = 0; i < 10; i++)
+          tick();
+        return tx_crdt.init_done();
+      };
+      rtile::TxCredits::Grant gp, gnp, gcpl, inf;
+      gp.infinite = gnp.infinite = gcpl.infinite = false;
+      gp.hdr = 2;
+      gp.data = 40; // one 512 B MWr (32) at a time
+      gnp.hdr = 1;
+      gnp.data = 1;
+      gcpl.hdr = 2;
+      gcpl.data = 8; // two 64 B CplDs
+      printf("    before re-init: early=%lu\n",
+             (unsigned long)(bar_read(0x0048) & 0xFFFF));
+      ok &= reinit(gp, gnp, gcpl, 300);
+      uint64_t st0 = bar_read(0x0040);
+      auto fld = [&](int t) { return (st0 >> (t * 20)) & 0xFFFFF; };
+      // P and NP: done_h, done_d set, inf clear; P holds 2 hdr / 40 data
+      bool st_ok = ((fld(0) >> 16) == 0xC) && ((fld(0) >> 10 & 0x3F) == 2) &&
+                   ((fld(0) & 0x3FF) == 40) && ((fld(1) >> 16) == 0xC);
+      printf("    status 0x40 = 0x%016lx (P: hdr %lu data %lu)\n",
+             (unsigned long)st0, (unsigned long)(fld(0) >> 10 & 0x3F),
+             (unsigned long)(fld(0) & 0x3FF));
+      ok &= st_ok;
+      {
+        bool a = xfer(true, 0x1D0000000ULL, 0x1000, 4096, 0, why);
+        printf("    C2H 4 KB: %s %s\n", a ? "ok" : "FAIL", why.c_str());
+        bool b = xfer(false, 0x1D0001000ULL + 1, 0x1001, 3000, 0, why);
+        printf("    H2C 3000 B: %s %s\n", b ? "ok" : "FAIL", why.c_str());
+        bool c = xfer(true, 0x1D0002000ULL + 6, 0x1006, 777, 0, why);
+        printf("    C2H 777 B: %s %s\n", c ? "ok" : "FAIL", why.c_str());
+        ok &= a && b && c;
+      }
+      ok &= check_tlps("finite credits");
+      uint64_t early = bar_read(0x0048) & 0xFFFF;
+      ok &= reinit(inf, inf, inf, 0);
+      uint64_t st1 = bar_read(0x0040);
+      ok &= ((st1 >> 16) & 0xF) == 0xF; // P: done_h, done_d, inf_h, inf_d
+      ok &= xfer(true, 0x1D0000000ULL, 0x1000, 4096, 0, why);
+      ok &= check_tlps("infinite again");
+      printf("    TLPs sent before credit init: %lu\n", (unsigned long)early);
+      if (ok) {
+        printf("  [OK] PASS (no TLP without credits)\n");
         pass++;
       } else {
         printf("  [X] FAIL (%s)\n", why.c_str());

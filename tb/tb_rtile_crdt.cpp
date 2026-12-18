@@ -8,8 +8,10 @@
 //       (hdr update_cnt[5:4], data update_cnt[11:8] for CPL).
 
 #include "Vrtile_crdt.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <verilated.h>
 
 static Vrtile_crdt *dut;
@@ -34,17 +36,17 @@ static void reset() {
   dut->tx_dcrdt_init = 0;
   dut->tx_dcrdt_update = 0;
   dut->tx_dcrdt_update_cnt = 0;
-  dut->tx_cpl_hdr_dec = 0;
-  dut->tx_cpl_data_dec = 0;
-  dut->tx_cpl_data_amt = 0;
+  dut->tx_use = 0;
+  dut->tx_use_type = 0;
+  dut->tx_use_d = 0;
   for (int i = 0; i < 5; i++)
     tick();
   dut->rst_n = 1;
   tick();
 }
 
-static void check(const char *name, bool ok, const char *detail = "") {
-  printf("  %s %s %s\n", ok ? "[OK] PASS" : "[X] FAIL", name, detail);
+static void check(const char *name, bool ok, const std::string &detail = "") {
+  printf("  %s %s %s\n", ok ? "[OK] PASS" : "[X] FAIL", name, detail.c_str());
   (ok ? pass : fail)++;
 }
 
@@ -152,79 +154,140 @@ int main(int argc, char **argv) {
   dut->tx_dcrdt_init = 0;
   tick();
 
+  // TX credit helpers: per-type state as the TX arbiter sees it
+  auto h_ok = [&](int t) { return (dut->tx_h_ok >> t) & 1; };
+  auto d_inf = [&](int t) { return (dut->tx_d_inf >> t) & 1; };
+  auto d_av = [&](int t) {
+    return (int)((dut->tx_d_avail >> (16 * t)) & 0xFFFF);
+  };
+  auto status_h = [&](int t) {
+    uint64_t w = ((uint64_t)dut->tx_status[1] << 32) | dut->tx_status[0];
+    return (int)((w >> (t * 20 + 10)) & 0x3F);
+  };
+  auto early = [&]() { return (int)(dut->tx_status[2] & 0xFFFF); };
+  auto use = [&](int t, int d) {
+    dut->tx_use = 1;
+    dut->tx_use_type = t;
+    dut->tx_use_d = d;
+    tick();
+    dut->tx_use = 0;
+    tick();
+  };
+  // UG-20316 4.3.1.2.2 init for all types: init, (ack), updates while init
+  // is high (hdr[t] / data[t] credits, 0 = one update of 0 = infinite), drop
+  // init 2 cycles after the last update
+  auto tx_init = [&](const int hdr[3], const int dat[3]) {
+    dut->tx_hcrdt_init = dut->tx_dcrdt_init = 0x7;
+    tick();
+    int h[3] = {hdr[0], hdr[1], hdr[2]}, d[3] = {dat[0], dat[1], dat[2]};
+    bool first = true;
+    for (;;) {
+      uint32_t hu = 0, hc = 0, du = 0, dc = 0;
+      for (int t = 0; t < 3; t++) {
+        if (first || h[t] > 0) {
+          int n = std::min(h[t], 3);
+          hu |= 1u << t;
+          hc |= (uint32_t)n << (2 * t);
+          h[t] -= n;
+        }
+        if (first || d[t] > 0) {
+          int n = std::min(d[t], 15);
+          du |= 1u << t;
+          dc |= (uint32_t)n << (4 * t);
+          d[t] -= n;
+        }
+      }
+      first = false;
+      if (!hu && !du)
+        break;
+      dut->tx_hcrdt_update = hu;
+      dut->tx_hcrdt_update_cnt = hc;
+      dut->tx_dcrdt_update = du;
+      dut->tx_dcrdt_update_cnt = dc;
+      tick();
+    }
+    dut->tx_hcrdt_update = dut->tx_dcrdt_update = 0;
+    tick();
+    tick();
+    dut->tx_hcrdt_init = dut->tx_dcrdt_init = 0;
+    tick();
+    tick();
+  };
+
   //-------------------------------------------------------------------------
-  printf("\nTest 5: TX CPL credits use the packed CPL fields only\n");
+  printf("\nTest 5: TX before credit init: allowed and counted\n");
   reset();
   {
-    // P and NP fields fully set, CPL field = 0 -> no CPL credits
-    dut->tx_hcrdt_update = 0x7;
-    dut->tx_hcrdt_update_cnt = 0x0F; // P=3, NP=3, CPL=0
-    dut->tx_dcrdt_update = 0x7;
-    dut->tx_dcrdt_update_cnt = 0x0FF; // P=15, NP=15, CPL=0
-    tick();
-    dut->tx_hcrdt_update = dut->tx_dcrdt_update = 0;
-    tick();
-    bool none = !dut->tx_cpl_hdr_ok && !dut->tx_cpl_data_ok;
-    // CPL field: hdr 3, data 15
-    dut->tx_hcrdt_update = 0x4;
-    dut->tx_hcrdt_update_cnt = 3 << 4;
-    dut->tx_dcrdt_update = 0x4;
-    dut->tx_dcrdt_update_cnt = 15 << 8;
-    tick();
-    dut->tx_hcrdt_update = dut->tx_dcrdt_update = 0;
-    tick();
-    check("P/NP fields ignored, CPL field counted",
-          none && dut->tx_cpl_hdr_ok && dut->tx_cpl_data_ok);
+    bool all_ok =
+        h_ok(0) && h_ok(1) && h_ok(2) && d_inf(0) && d_inf(1) && d_inf(2);
+    use(0, 32);
+    use(2, 1);
+    check("TLPs allowed before init, early counter = 2",
+          all_ok && early() == 2);
   }
 
   //-------------------------------------------------------------------------
-  printf("\nTest 6: TX CPL credits accumulate and drain exactly\n");
+  printf("\nTest 6: TX infinite credits (one update of 0 during init)\n");
   reset();
   {
-    for (int i = 0; i < 5; i++) { // 5 x 3 = 15 header credits
-      dut->tx_hcrdt_update = 0x4;
-      dut->tx_hcrdt_update_cnt = 3 << 4;
-      tick();
-      dut->tx_hcrdt_update = 0;
-      tick();
+    const int z[3] = {0, 0, 0};
+    tx_init(z, z);
+    bool ok = true;
+    for (int i = 0; i < 100; i++) {
+      use(0, 32);
+      ok &= h_ok(0) && d_inf(0);
     }
-    int n = 0;
-    while (dut->tx_cpl_hdr_ok && n < 100) {
-      dut->tx_cpl_hdr_dec = 1;
-      tick();
-      dut->tx_cpl_hdr_dec = 0;
-      tick();
-      n++;
-    }
-    char d[64];
-    snprintf(d, sizeof(d), "(drained %d, expected 15)", n);
-    check("5 x 3 header credits", n == 15, d);
+    check("never blocks, no early TLPs",
+          ok && h_ok(1) && h_ok(2) && early() == 0);
   }
 
   //-------------------------------------------------------------------------
-  printf("\nTest 7: TX CPL data credits decrement by amount\n");
+  printf("\nTest 7: TX finite credits per type, consume and return\n");
   reset();
   {
-    for (int i = 0; i < 2; i++) { // 2 x 15 = 30 data credits
-      dut->tx_dcrdt_update = 0x4;
-      dut->tx_dcrdt_update_cnt = 15 << 8;
-      tick();
-      dut->tx_dcrdt_update = 0;
+    const int hdr[3] = {5, 2, 7}, dat[3] = {40, 1, 30};
+    tx_init(hdr, dat);
+    bool init_ok = !d_inf(0) && d_av(0) == 40 && d_av(1) == 1 &&
+                   d_av(2) == 30 && status_h(0) == 5 && status_h(1) == 2 &&
+                   status_h(2) == 7;
+    check("packed counts per type during init", init_ok,
+          "P " + std::to_string(status_h(0)) + "/" + std::to_string(d_av(0)) +
+              " NP " + std::to_string(status_h(1)) + "/" +
+              std::to_string(d_av(1)) + " CPL " + std::to_string(status_h(2)) +
+              "/" + std::to_string(d_av(2)));
+    use(0, 32); // 512 B MWr
+    bool after1 = h_ok(0) && d_av(0) == 8;
+    check("512 B MWr takes 1 header and 32 data credits", after1);
+    use(1, 0);
+    use(1, 0);
+    check("NP header credits run out after 2", !h_ok(1));
+    // return 1 NP header, 32 P data at runtime (init low)
+    dut->tx_hcrdt_update = 0x2;
+    dut->tx_hcrdt_update_cnt = 1 << 2;
+    tick();
+    dut->tx_hcrdt_update = 0;
+    for (int i = 0; i < 2; i++) {
+      dut->tx_dcrdt_update = 0x1;
+      dut->tx_dcrdt_update_cnt = 15;
       tick();
     }
-    dut->tx_cpl_data_dec = 1;
-    dut->tx_cpl_data_amt = 20;
+    dut->tx_dcrdt_update_cnt = 2;
     tick();
-    dut->tx_cpl_data_dec = 0;
+    dut->tx_dcrdt_update = 0;
     tick();
-    bool left = dut->tx_cpl_data_ok;
-    dut->tx_cpl_data_dec = 1;
-    dut->tx_cpl_data_amt = 10;
-    tick();
-    dut->tx_cpl_data_dec = 0;
-    tick();
-    check("30 - 20 leaves credits, - 10 more exhausts",
-          left && !dut->tx_cpl_data_ok);
+    check("runtime updates return credits", h_ok(1) && d_av(0) == 40);
+    check("no early TLPs after init", early() == 0);
+  }
+
+  //-------------------------------------------------------------------------
+  printf("\nTest 8: TX credit re-init (finite -> infinite)\n");
+  {
+    const int z[3] = {0, 0, 0};
+    tx_init(z, z);
+    use(1, 0);
+    use(1, 0);
+    use(1, 0);
+    check("re-init with 0 = infinite again", h_ok(1) && d_inf(0) && d_inf(2));
   }
 
   printf("\n=== Results: %d passed, %d failed ===\n", pass, fail);
