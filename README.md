@@ -17,7 +17,7 @@ Intel Agilex 7 R-Tile (PCIe Gen5 x16).
 ### Simulation
 
 ```bash
-cd tb && ./run.sh           # Run all 18 integration tests
+cd tb && ./run.sh           # Run all 21 integration tests
 cd tb && ./run_tests.sh     # Run regression + benchmarks
 ```
 
@@ -76,7 +76,7 @@ sudo ./dma_test 0000:b1:00.0 h2c 64
 
 | Test Suite | Result |
 |------------|--------|
-| Integration tests | 18/18 PASS |
+| Integration tests | 21/21 PASS |
 | DMA burst tests | 13/13 PASS |
 | Regression tests | 7/7 PASS |
 | MSI-X table unit tests | 9/9 PASS |

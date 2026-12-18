@@ -57,7 +57,7 @@ Test the complete system with PCIe TLP simulation.
 
 | Test | Command | Description |
 |------|---------|-------------|
-| Integration | `./run.sh` | 18 end-to-end tests via tb_rtile.cpp |
+| Integration | `./run.sh` | 21 end-to-end tests via tb_rtile.cpp |
 
 **Tests included:**
 1. RAM write/read
@@ -78,6 +78,9 @@ Test the complete system with PCIe TLP simulation.
 16. MSI-X mask and Pending Bit Array
 17. irq_en gating and 64-bit MSI-X address
 18. Address decode (MSI-X region, unmapped space)
+19. C2H completion write-back (record after all data MWrs, wb_seq)
+20. H2C write-back + MSI-X ordering (data, record, interrupt)
+21. Write-back disabled (no record, n-1 behaviour)
 
 **When to update:**
 - When changing signal encoding or trace formats
@@ -126,7 +129,7 @@ cd tb/
 ./run_dma_burst_test.sh   # DMA engine burst tests
 
 # Integration tests  
-./run.sh                  # Full system tests (18 tests)
+./run.sh                  # Full system tests (21 tests)
 
 # Full regression
 ./run_tests.sh            # Everything + benchmarks

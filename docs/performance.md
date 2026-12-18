@@ -27,6 +27,7 @@ otherwise.
 | OS / access | Linux, vfio-pci (IOMMU enabled) |
 | Link | `LnkCap 32GT/s x16`, `LnkSta 16GT/s (downgraded) x16`: trains at Gen4, not Gen5 |
 | Root complex limits | MaxPayload 512 B, MaxReadReq 512 B (the design only uses 32 B TLPs) |
+| NUMA | 2 sockets, 96 threads, FPGA on node 1 (CPUs 24-47, 72-95). Build 0x1C measurements are pinned to CPU 24; see [NUMA placement study](#numa-placement-study-build-0x1c) |
 
 **Reference:** Intel R-Tile Performance Design Example achieves ~59 GB/s read/write on Gen5 x16.
 
@@ -154,6 +155,10 @@ interrupt time, no extra messages.
 | 1 KB | 25.36 / 25.74 / 29.58 | 4.94 / 5.00 / 5.40 |
 | 4 KB | 90.08 / 91.49 / 102.83 | 6.53 / 6.87 / 10.43 |
 
+> These MSI-X tables (and `irq_trace` below) were taken unpinned, with the
+> MSI-X interrupt on its default core. Placement changes the results
+> considerably, see the [NUMA placement study](#numa-placement-study-build-0x1c).
+
 #### FPGA time vs. time outside the FPGA (`dma_test irq_trace`)
 
 Single traced transfer after a warm-up, from the PCIe sniffer:
@@ -176,6 +181,178 @@ Single traced transfer after a warm-up, from the PCIe sniffer:
   same `c2h_irq 256 100` gave min 3.83 us in one run and 5.21 us in the next,
   while the FPGA part is ~0.3 us. Likely interrupt CPU placement / idle
   states (not verified; check with IRQ affinity and CPU pinning).
+
+### Design v3 with completion write-back (Build 0x1C)
+
+Adds `ctrl.wb_en`: the DMA writes an 8-byte record to host memory after the
+data (and before the MSI-X), and the CPU polls that memory. Timing: setup
++0.128 ns, hold +0.004 ns. n-1 behaviour unchanged (polled DMA 8 B - 4 KB,
+`dump_debug test`, `dma_test regs`, 0x1B-equal times when pinned).
+
+**Measured:** 2026-12-18, `taskset -c 24`, 100 iterations per method, every
+transfer data-checked (C2H data already in host memory when the completion is
+seen), host wall clock from the start write to completion seen, us:
+
+| Size | H2C poll | H2C MSI-X | H2C write-back | C2H poll | C2H MSI-X | C2H write-back |
+|------|----------|-----------|----------------|----------|-----------|----------------|
+| 8 B | 1.97 | 4.94 | 1.83 | 1.06 | 4.03 | 1.18 |
+| 64 B | 2.41 | 5.50 | 2.67 | 1.12 | 4.03 | 1.14 |
+| 256 B | 6.87 | 9.91 | 6.79 | 1.97 | 4.19 | 1.37 |
+| 1 KB | 23.98 | 26.24 | 23.55 | 2.73 | 5.06 | 2.12 |
+| 4 KB | 89.74 | 91.11 | 87.70 | 5.59 | 7.80 | 5.28 |
+
+Averages; min/max in the tool output. `poll` reads `status.done` over BAR0
+(~0.8 us per read), `MSI-X` waits on the eventfd, `write-back` polls the
+record in host memory.
+
+- MSI-X costs 2.2-3.5 us more than the other two on every transfer
+  (interrupt delivery + eventfd wake), and has the largest spread.
+- Write-back vs. polling the done bit: no difference for the smallest
+  transfers (both are about one PCIe round trip, ~1.1 us), then write-back
+  wins by the granularity of the polled BAR read: C2H 256 B 1.37 vs 1.97 us,
+  1 KB 2.12 vs 2.73 us, 4 KB 5.28 vs 5.59 us. Its spread is also the
+  smallest (C2H 256 B: 1.34-1.41 us).
+- Write-back also frees the CPU from hammering BAR0 while the DMA runs.
+- H2C is bounded by the 32 B host reads (one outstanding), so the completion
+  method matters little there (<3 us of ~90 us at 4 KB).
+
+### NUMA placement study (Build 0x1C)
+
+Where the tool, its buffers and the interrupt run changes the results by up
+to 44 %. All numbers: bitstream 0x1C, host wall clock, averages, iommufd
+backend.
+
+#### Topology
+
+| | |
+|---|---|
+| CPU | 2 x Intel Xeon Gold 6336Y (24 cores, 2 threads each), 96 CPUs |
+| NUMA node 0 | CPUs 0-23, 48-71 (socket 0) |
+| NUMA node 1 | CPUs 24-47, 72-95 (socket 1), **the FPGA is attached here** (`numa_node` = 1) |
+| SMT pairs | CPU *n* and *n*+48 share a core (24/72 near, 0/48 far) |
+| Node distance | 10 local, 20 remote (one UPI hop) |
+| Frequency | `schedutil`; idle cores sit at 800 MHz, max 2401 MHz. Busy-poll loops ramp the core up, short runs include some ramp |
+| Memory | 2 TB per node |
+| MSI-X vector 0 | observed default delivery to CPU 37 (near socket, a different core than the tool on CPU 24) |
+
+"Near" means node 1 (same socket as the FPGA's root port), "far" node 0.
+Placement was done with `numactl --physcpubind=<cpu> --membind=<node>`;
+`/proc/<pid>/numa_maps` confirmed the DMA buffer pages land on the requested
+node. Short runs (100 iterations of a 90 us transfer = 9 ms) were not stable;
+the tables below use 100 iterations for latencies of a few us and 2000
+iterations (3 rounds, spread < 1 %) for the 4 KB H2C study.
+
+#### 1. CPU placement alone: BAR read latency
+
+`dump_debug latency`, RAM read at 0x1100, no DMA buffer involved (3 runs):
+
+| Tool runs on | BAR read |
+|--------------|----------|
+| CPU 24 (near) | 755 ns |
+| CPU 72 (near, SMT sibling of 24) | 684-754 ns |
+| CPU 36 (near, other core) | 712-777 ns |
+| CPU 0 (far) | 830 ns |
+| CPU 48 (far, SMT sibling of 0) | 818-833 ns |
+| CPU 12 (far, other core) | 855 ns |
+
+A far core costs about 80-100 ns per BAR read (one socket hop). SMT sibling
+vs. other core makes no measurable difference.
+
+#### 2. CPU node x buffer node, three completion methods
+
+Same transfer, 100 iterations per cell, us (avg). `poll` = done bit over
+BAR0, `MSI-X` = interrupt on its default core, `wb` = write-back record.
+
+| CPU / buffer | 64 B H2C poll / MSI-X / wb | 64 B C2H poll / MSI-X / wb | 4 KB H2C poll / MSI-X / wb | 4 KB C2H poll / MSI-X / wb |
+|---|---|---|---|---|
+| near / near | 2.41 / 5.54 / 2.57 | 1.11 / 4.12 / 1.12 | 90.4 / 91.2 / 87.7 | 5.60 / 7.86 / 5.30 |
+| near / far | 2.41 / 6.59 / 2.53 | 1.10 / 5.62 / 1.14 | 90.3 / 92.4 / 87.8 | 5.56 / 9.11 / 5.34 |
+| far / near | 3.69 / 7.25 / 3.34 | 1.38 / 5.93 / 1.56 | 126.3 / 130.0 / 125.9 | 5.55 / 9.73 / 5.56 |
+| far / far | 2.90 / 7.34 / 3.20 | 1.36 / 5.87 / 1.57 | 109.1 / 112.7 / 108.2 | 5.56 / 9.70 / 5.65 |
+
+- C2H is flat across placements except for MSI-X: the FPGA's writes are
+  posted and the completion is one round trip.
+- H2C 4 KB varies by 44 % (87.7 to 125.9 us), by CPU node first, buffer
+  node second.
+- MSI-X is slower whenever anything is far. With the buffer bound to the
+  far node (`--membind`) the tool's own and the kernel's allocations (eventfd
+  etc.) move there too, which probably explains the near-CPU/far-buffer MSI-X
+  increase (not isolated).
+
+#### 3. Why: cache coherence of the source buffer (H2C 4 KB, write-back)
+
+The tool writes the 4 KB source buffer just before each H2C transfer, so its
+lines sit (modified) in that CPU's cache. The FPGA's 128 sequential 32 B
+reads then hit that cache, or have to snoop it across the socket link. With
+`DMA_TEST_FLUSH=1` the tool flushes the lines (`clflush`) before the transfer
+so the data is only in DRAM. us per transfer, 2000 iterations, 3 rounds:
+
+| CPU / buffer node | no flush (data in the CPU's cache) | flush (data in DRAM) |
+|---|---|---|
+| near / near | **87.8** | 95.6 |
+| near / far | **87.8** | 112.1 |
+| far / near | **125.6** | 95.6 |
+| far / far | **108.6** | 112.3 |
+
+Per 32 B read (transfer time / 128):
+
+| Where the FPGA's read is served from | us per read |
+|---|---|
+| Cache of the near socket | 0.686 |
+| DRAM on the near node | 0.747 (+0.06) |
+| Cache of the far socket, buffer's home on the far node | 0.848 (+0.16) |
+| DRAM on the far node | 0.877 (+0.19) |
+| Cache of the far socket, buffer's home on the near node | 0.981 (+0.30) |
+
+- After a flush the result depends only on where the DRAM is (95.6 us near,
+  112.2 us far), not on which CPU touched it. That confirms the cause.
+- Without a flush a near CPU is best (87.8 us, the reads are cache hits on
+  the FPGA's socket, 8 us better than from DRAM), and a far CPU is worst when
+  the buffer's home node is the near one (125.6 us): each read goes to the
+  near home agent and then has to snoop the far socket's cache, two hops.
+- A far buffer costs the FPGA about 0.13 us per read (+16.6 us per 4 KB)
+  when the data comes from DRAM.
+
+#### 4. Interrupt placement (MSI-X, tool on CPU 24, buffer on node 1)
+
+The MSI-X vector's IRQ (`/proc/irq/<n>/smp_affinity_list`) was moved while
+the tool waited (`DMA_TEST_WAIT_FILE`), 2000 transfers per cell, busy-polling
+eventfd read. us:
+
+| MSI-X delivered to | H2C 64 B | C2H 64 B |
+|--------------------|----------|----------|
+| CPU 24, the tool's own core | **2.85** | **1.67** |
+| CPU 72, SMT sibling of the tool's core | 5.40 | 4.56 |
+| CPU 37, near socket, other core (default) | 5.57 | 4.16 |
+| CPU 0, far socket | 6.75 | 5.62 |
+| CPU 12, far socket, other core | 7.20 | 5.77 |
+
+- Handling the interrupt on the same core that waits for it removes about
+  2.7 us for H2C and 2.5 us for C2H, to within 0.4-0.6 us of polling the
+  done bit (2.41 / 1.12 us). This suggests the interrupt itself is cheap and
+  the cost in the other rows is notifying a different core (not isolated).
+- An SMT sibling is as bad as another core here; a far core adds a further
+  1.2-1.6 us.
+- Caveat: this tool busy-polls the eventfd. A tool that sleeps in `poll()`
+  would add scheduler wake-up latency; not measured.
+
+#### Practical settings for measurements
+
+1. Pin the tool to a core on the FPGA's node (`numactl --physcpubind=24`).
+2. Allocate the DMA buffers on that node (`--membind=1`, or first-touch
+   from the pinned core).
+3. For MSI-X latency, steer the vector to the waiting core; otherwise
+   expect +2.5 us.
+4. Keep the producing CPU on the near node, or flush the source buffer
+   (`DMA_TEST_FLUSH=1`) to avoid cross-socket snoops on H2C.
+5. Report the placement with every number. Unpinned runs land on either
+   socket: this produced the 88-90 us vs. 111-112 us H2C 4 KB results seen
+   before 0x1C.
+
+Open questions: the frequency governor was left at `schedutil`
+(`performance` was not tried on this shared host), and DDIO behaviour
+(whether the FPGA's writes land in the near socket's L3) was not measured
+directly.
 
 ### v1 vs v2 Comparison
 
@@ -281,6 +458,10 @@ for i in $(seq 10); do sudo ./dma_test 0000:b1:00.0 h2c 64 | tail -1; done
 # DMA transfer test
 sudo ./dma_test 0000:b1:00.0 h2c 256
 sudo ./dma_test 0000:b1:00.0 c2h 256
+
+# NUMA-aware runs (FPGA on node 1): pin the tool and its memory
+numactl --physcpubind=24 --membind=1 sudo ./dma_test 0000:b1:00.0 compare 4096 2000
+DMA_TEST_FLUSH=1 numactl --physcpubind=0 --membind=1 sudo -E ./dma_test 0000:b1:00.0 h2c_wb 4096 2000
 
 # DMA completed by MSI-X (v3), 100 runs, host wall clock
 sudo ./dma_test 0000:b1:00.0 irq 4096 100

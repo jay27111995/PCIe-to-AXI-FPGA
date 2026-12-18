@@ -85,12 +85,26 @@ Bidirectional DMA between local RAM and host memory.
 **Registers (offset from 0x0000):**
 | Offset | Name       | Description                                       |
 |--------|------------|---------------------------------------------------|
-| 0x00   | ctrl       | [0] start, [1] dir (0=H2C, 1=C2H), [2] irq_en     |
+| 0x00   | ctrl       | [0] start, [1] dir (0=H2C, 1=C2H), [2] irq_en, [3] wb_en |
 | 0x08   | status     | [0] busy, [1] done (latched)                      |
 | 0x10   | host_addr  | Host memory physical address (64-bit)             |
 | 0x18   | local_addr | Local RAM address (32-bit)                        |
 | 0x20   | length     | Transfer size in bytes                            |
 | 0x28   | burst_len  | AXI burst length (beats per transaction)          |
+| 0x30   | wb_addr    | Host address of the completion record (64-bit)    |
+| 0x38   | wb_seq     | Completed transfers (read-only, wraps)            |
+
+**Completion:** after the data, in this order:
+1. `wb_en`: an 8-byte record `{seq[31:0], 30'b0, dir, 1}` is written to
+   `wb_addr` through the host write port (seq = `wb_seq` after this
+   transfer), so it follows the C2H data MWrs (posted ordering).
+2. `status.done` is set.
+3. `irq_en`: MSI-X vector 0 (after the record).
+
+`busy` stays set until the record is handed to the bridge. With `wb_en`
+clear, done/irq timing is unchanged. The host can poll the record in its
+own memory instead of reading `status` over BAR0 (~0.8 us per read) or
+waiting for an interrupt.
 
 **Transfer Flow:**
 - **H2C** (Host→Card): DMA issues MRd → receives CplD → writes to local RAM

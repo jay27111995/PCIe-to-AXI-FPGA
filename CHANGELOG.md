@@ -1,8 +1,34 @@
 # Changelog
 
-## v3.0 - unreleased (MSI-X DMA completion)
+## v3.0 - unreleased (MSI-X DMA completion, completion write-back)
 
-**DMA completion by MSI-X interrupt, hardware-verified on build 0x1B.**
+**DMA completion by MSI-X interrupt, hardware-verified on build 0x1B.
+Completion write-back hardware-verified on build 0x1C.**
+
+### Completion write-back (after 0x1B)
+- DMA `ctrl[3]` = `wb_en`, `0x30 wb_addr`, `0x38 wb_seq` (read-only). After
+  the data, an 8-byte record `{seq, dir, done}` is written to host memory
+  behind the C2H data MWrs, then `status.done`, then MSI-X (`irq_en`).
+  `busy` covers the record write. With `wb_en` clear behaviour is unchanged.
+- Host library refactor: `pcie::Device` interface (`Bar`, `DmaBuffer`,
+  `Msix`) with hardware and simulation backends; IOMMU via iommufd
+  (default) or the legacy VFIO container (`PCIE_IOMMU=container`); DMA
+  buffers pre-faulted `MAP_SHARED` and unmapped on release; errors as
+  exceptions. Replaces `pcie-util`. Verified on 0x1B with both backends.
+- `dma_test h2c_wb | c2h_wb | wb` and `compare` (poll vs. MSI-X vs.
+  write-back); co-sim `SIM_CMD_MEM_WAIT`.
+- Integration tests 19-21 (record after data, before MSI-X, disabled).
+- Build 0x1C: timing met (setup +128 ps, hold +4 ps). Hardware: n-1
+  checks, polled DMA 8 B - 4 KB, write-back 1000/1000 and the
+  poll / MSI-X / write-back comparison pass (see Performance). Measurements
+  are pinned to the FPGA's NUMA node; unpinned runs differ by 1.5-2 us per
+  PCIe round trip.
+- NUMA placement study on 0x1C (see Performance): CPU node x buffer node,
+  cache-coherence cause of the H2C 4 KB spread (87.8 to 125.6 us), MSI-X
+  interrupt placement (same-core delivery: C2H 64 B 1.67 us vs 4.16 us).
+  `DmaBuffer::flush()`, `DMA_TEST_FLUSH`, `DMA_TEST_WAIT_FILE` test hooks.
+- `sim_server` built with `-fno-strict-aliasing` (GCC 8.5 -O2 miscompiled
+  the Verilator model).
 
 - **Commit:** `fec3be3`
 - **SOF:** `pcie-bridge-revid-0x1B-git-v1.0-68-g78b4a70-md5-404f8a147be4135523f73910da84a468.sof`
@@ -50,7 +76,7 @@ dump_debug status/test/latency, dma_test regs, polled h2c/c2h 8 B - 4 KB,
 ### Test Results
 | Test | Result |
 |------|--------|
-| Simulation integration (tb/run.sh) | 18/18 PASS |
+| Simulation integration (tb/run.sh) | 21/21 PASS (18 at 0x1B) |
 | Simulation regression (tb/run_tests.sh) | 7/7 PASS |
 | MSI-X table unit test | 9/9 PASS |
 | DMA burst / rx_seg_fifo / rtile_crdt / bridge / sniffer unit tests | 13/13, 4/4, 8/8, 5/5, 6/6 PASS |

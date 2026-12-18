@@ -16,7 +16,7 @@ module load verilator/5.024  # If using modules
 ./run.sh
 ```
 
-Runs 18 tests:
+Runs 21 tests:
 1. RAM write/read
 2. RAM multiple addresses
 3. Debug register read
@@ -35,6 +35,9 @@ Runs 18 tests:
 16. MSI-X mask and Pending Bit Array
 17. irq_en gating and 64-bit MSI-X address (4DW header)
 18. Address decode (MSI-X region, unmapped space)
+19. C2H completion write-back (record after all data MWrs, wb_seq)
+20. H2C write-back + MSI-X ordering (data, record, interrupt)
+21. Write-back disabled (no record, n-1 behaviour)
 
 Test 10 programs MSI-X vector 0 with 32-bit writes like Linux, runs a C2H DMA
 and checks the message (3DW header, Length 1, BE F/0, address/data) arrives
@@ -117,6 +120,7 @@ Defined in `lib/sim_protocol.h`:
 | SIM_CMD_DMA_WRITE| Write to simulated host memory|
 | SIM_CMD_READ32 / WRITE32 | 1-DW MRd/MWr, exactly as a CPU `readl`/`writel` |
 | SIM_CMD_IRQ_WAIT | Wait for an MSI/MSI-X message (MWr to 0xFEExxxxx) |
+| SIM_CMD_MEM_WAIT | Wait until a host-memory QW changes (completion record), returns the cycle |
 
 The server checks every TLP the design sends: Byte Enable rules, 3DW header
 for addresses below 4 GB, CplD Length / Byte Count / Lower Address and RCB.

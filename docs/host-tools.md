@@ -88,6 +88,8 @@ sudo ./dma_test <device> <command> [size] [iterations]
 | `h2c_irq`, `c2h_irq`  | Transfer completed by MSI-X vector 0, timed       |
 | `irq`                 | Both directions with MSI-X                        |
 | `irq_trace`           | One MSI-X transfer per direction: FPGA time (sniffer) vs. host wall clock (sizes up to 256 B fit the trace) |
+| `h2c_wb`, `c2h_wb`, `wb` | Transfer completed by the write-back record (`ctrl.wb_en`), CPU polls host memory, timed |
+| `compare`             | Same transfer with poll done bit / MSI-X / write-back, both directions, min/avg/max |
 | `latency`             | Host memory read latency from the PCIe sniffer    |
 | `regs`                | DMA register access only                          |
 
@@ -131,16 +133,76 @@ echo vfio-pci | sudo tee /sys/bus/pci/devices/0000:b1:00.0/driver_override
 echo 0000:b1:00.0 | sudo tee /sys/bus/pci/drivers/vfio-pci/bind
 ```
 
+**Test hooks (environment variables)**
+
+| Variable | Effect |
+|----------|--------|
+| `PCIE_IOMMU=auto\|iommufd\|container` | IOMMU backend (hardware) |
+| `DMA_TEST_FLUSH=1` | `dma_test`: `clflush` the DMA buffers before each timed transfer (NUMA / coherence experiments) |
+| `DMA_TEST_WAIT_FILE=<path>` | `dma_test`: after enabling MSI-X, wait until the file exists (lets a script move the interrupt with `/proc/irq/<n>/smp_affinity_list`) |
+| `PCIE_SIM_SOCKET=<path>` | Simulation socket |
+
+On a multi-socket host pin the tool and its memory to the FPGA's node:
+`numactl --physcpubind=<cpu> --membind=<node> sudo ./dma_test ...` (node:
+`cat /sys/bus/pci/devices/<bdf>/numa_node`). See
+[Performance](performance.md#numa-placement-study-build-0x1c).
+
+## Host Library (`host/lib`)
+
+All tools use one interface, `pcie::Device` (`pcie_device.h`), so the same
+code runs on hardware and against the co-simulation.
+
+```cpp
+auto dev = pcie::Device::open("0000:b1:00.0");  // or "sim"
+pcie::Bar &bar = dev->bar(0);                    // read32/64, write32/64
+auto buf = dev->allocDma(4096, 0x100000000);     // DMA buffer at a fixed IOVA
+buf->write64(0, pattern);                        // CPU access (HW and sim)
+
+pcie::MsixLayout l = dev->msix().layout();       // from config space
+dev->msix().enable(1);                           // vfio programs the table
+bar.write64(DMA_CTRL, start | irq_en);
+uint64_t n = dev->msix().wait(0, 100000);        // vector 0, 100 ms, spin
+```
+
+| Class | Hardware | Simulation |
+|-------|----------|------------|
+| `Device` | vfio-pci device; enables Memory Space + Bus Master | `sim_server` socket |
+| `Bar` | mmap of the BAR region | `SIM_CMD_READ32/64`, `WRITE32/64` |
+| `DmaBuffer` | `MAP_SHARED` anonymous memory, pre-faulted, IOMMU-mapped; unmapped on destruction | simulated host memory |
+| `Msix` | `VFIO_DEVICE_SET_IRQS`, one eventfd per vector | programs the MSI-X table like the kernel, `SIM_CMD_IRQ_WAIT` |
+
+Errors are reported as `pcie::Error` exceptions (operation and errno); the
+tools print them and exit with status 1.
+
+**IOMMU backends** (hardware), selected with `PCIE_IOMMU`:
+
+| `PCIE_IOMMU` | Backend | Interface |
+|--------------|---------|-----------|
+| `auto` (default) | iommufd, else container | |
+| `iommufd` | iommufd | `/dev/vfio/devices/vfioN` bound to `/dev/iommu`, one IOAS (`IOMMU_IOAS_MAP`) |
+| `container` | legacy VFIO | `/dev/vfio/vfio` + `/dev/vfio/<group>`, type1v2 (`VFIO_IOMMU_MAP_DMA`) |
+
+The backend in use is printed (`DMA buffer: ... (iommufd)`). iommufd needs
+kernel headers with the iommufd UAPI at build time (Linux 6.6+) and
+`CONFIG_IOMMUFD` + `CONFIG_VFIO_DEVICE_CDEV` at run time; otherwise only the
+container backend is built or used. With `sudo`, pass the variable through:
+`PCIE_IOMMU=container sudo -E ./dma_test ...`. Both backends give the same
+DMA and MSI-X results (see [Performance](performance.md)).
+
 ## Directory Structure
 
 ```
 host/
-├── build.sh           # Build script
+├── build.sh              # Build script
 ├── lib/
-│   ├── pcie-util.cpp  # BAR access (VFIO + simulation)
-│   └── sim_protocol.h # Co-sim protocol
+│   ├── pcie_device.h     # Device / Bar / DmaBuffer / Msix interface
+│   ├── pcie_device.cpp   # Device::open (hardware or "sim")
+│   ├── vfio_device.cpp   # vfio-pci, iommufd + container backends, MSI-X
+│   ├── sim_device.cpp    # sim_server backend
+│   └── sim_protocol.h    # Co-sim protocol
 └── tools/
-    ├── dump_debug.cpp # Debug/trace tool
-    ├── dma_test.cpp   # DMA test
-    └── bw_test.cpp    # Bandwidth test
+    ├── dump_debug.cpp    # Debug/trace tool
+    ├── dma_test.cpp      # DMA test (polled, MSI-X, traces)
+    ├── main.cpp          # test_bridge: basic register test
+    └── bw_test.cpp       # Bandwidth test (disabled)
 ```
