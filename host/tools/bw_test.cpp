@@ -2,7 +2,7 @@
 // PCIe Bandwidth Test Tool
 // Measures DMA throughput between host memory and FPGA
 //=============================================================================
-#include "pcie-util.h"
+#include "pcie_device.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +22,7 @@
 //=============================================================================
 // Wait for DMA to complete, return cycles waited
 //=============================================================================
-int wait_dma_done(PCIe::BAR &bar, int timeout_us = 1000000) {
+int wait_dma_done(pcie::Bar &bar, int timeout_us = 1000000) {
   int cycles = 0;
   while (cycles < timeout_us) {
     uint64_t status = bar.read64(DMA_STATUS);
@@ -36,7 +36,7 @@ int wait_dma_done(PCIe::BAR &bar, int timeout_us = 1000000) {
 //=============================================================================
 // Run DMA transfer and measure time
 //=============================================================================
-double run_dma_transfer(PCIe::BAR &bar, uint64_t host_addr, uint32_t local_addr,
+double run_dma_transfer(pcie::Bar &bar, uint64_t host_addr, uint32_t local_addr,
                         uint32_t length, bool h2c) {
   // Setup DMA
   bar.write64(DMA_HOST_ADDR, host_addr);
@@ -69,7 +69,7 @@ double run_dma_transfer(PCIe::BAR &bar, uint64_t host_addr, uint32_t local_addr,
 //=============================================================================
 // Bandwidth test: multiple iterations, report statistics
 //=============================================================================
-void bandwidth_test(PCIe::BAR &bar, void *host_buf, uint64_t host_iova,
+void bandwidth_test(pcie::Bar &bar, void *host_buf, uint64_t host_iova,
                     uint32_t size, int iterations, bool h2c) {
   const char *dir_str = h2c ? "H2C (Host -> FPGA)" : "C2H (FPGA -> Host)";
   printf("\n=== %s Bandwidth Test ===\n", dir_str);
@@ -129,7 +129,7 @@ void bandwidth_test(PCIe::BAR &bar, void *host_buf, uint64_t host_iova,
 //=============================================================================
 // Latency test: small transfers to measure round-trip time
 //=============================================================================
-void latency_test(PCIe::BAR &bar, void * /*host_buf*/, uint64_t host_iova,
+void latency_test(pcie::Bar &bar, void * /*host_buf*/, uint64_t host_iova,
                   int iterations) {
   printf("\n=== Latency Test (8-byte transfers) ===\n");
   printf("Iterations: %d\n\n", iterations);
@@ -162,7 +162,7 @@ void latency_test(PCIe::BAR &bar, void * /*host_buf*/, uint64_t host_iova,
 //=============================================================================
 // BAR access bandwidth test (MMIO, not DMA)
 //=============================================================================
-void bar_bandwidth_test(PCIe::BAR &bar, int iterations) {
+void bar_bandwidth_test(pcie::Bar &bar, int iterations) {
   printf("\n=== BAR Access Bandwidth Test (MMIO) ===\n");
   printf("Iterations: %d\n\n", iterations);
 
@@ -199,7 +199,7 @@ void bar_bandwidth_test(PCIe::BAR &bar, int iterations) {
 //=============================================================================
 // Verify data integrity
 //=============================================================================
-bool verify_transfer(PCIe::BAR &bar, void *host_buf, uint64_t host_iova,
+bool verify_transfer(pcie::Bar &bar, void *host_buf, uint64_t host_iova,
                      uint32_t size, bool h2c) {
   uint8_t *buf = (uint8_t *)host_buf;
 

@@ -10,8 +10,7 @@
 //   ./dump_debug <device> [command] [args]
 //   ./dump_debug sim [command] [args]    # Simulation mode
 //=============================================================================
-#include "pcie-util.h"
-#include "sim_protocol.h"
+#include "pcie_device.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -107,13 +106,13 @@ const char *tlp_type_name(int fmt, int type) {
 //=============================================================================
 // PCIe Sniffer Functions
 //=============================================================================
-void pcie_clear(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, CTRL_CLEAR); }
+void pcie_clear(pcie::Bar &bar) { bar.write64(PCIE_STATUS, CTRL_CLEAR); }
 
-void pcie_start(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, CTRL_START); }
+void pcie_start(pcie::Bar &bar) { bar.write64(PCIE_STATUS, CTRL_START); }
 
-void pcie_stop(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, CTRL_STOP); }
+void pcie_stop(pcie::Bar &bar) { bar.write64(PCIE_STATUS, CTRL_STOP); }
 
-void pcie_dump_status(PCIe::BAR &bar) {
+void pcie_dump_status(pcie::Bar &bar) {
   uint64_t status = bar.read64(PCIE_STATUS);
   uint64_t write_ptr = bar.read64(PCIE_WRITE_PTR);
   uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
@@ -131,7 +130,7 @@ void pcie_dump_status(PCIe::BAR &bar) {
   printf("  timestamp:     %lu\n", timestamp);
 }
 
-void pcie_dump_last(PCIe::BAR &bar) {
+void pcie_dump_last(pcie::Bar &bar) {
   printf("\nLast RX TLP:\n");
   uint64_t h0 = bar.read64(PCIE_LAST_RX);     // hdr[63:0] - DW1, DW2
   uint64_t h1 = bar.read64(PCIE_LAST_RX + 8); // hdr[127:64] - DW0, DW3
@@ -166,9 +165,9 @@ void pcie_dump_last(PCIe::BAR &bar) {
 #define CLOCK_PERIOD_NS 2
 
 // Forward declarations
-void pcie_dump_trace(PCIe::BAR &bar, int count);
+void pcie_dump_trace(pcie::Bar &bar, int count);
 
-void pcie_dump_trace(PCIe::BAR &bar, int count) {
+void pcie_dump_trace(pcie::Bar &bar, int count) {
   uint64_t entry_count = bar.read64(PCIE_ENTRY_COUNT);
   int to_dump =
       (count > 0 && (uint64_t)count < entry_count) ? count : entry_count;
@@ -285,7 +284,7 @@ void pcie_dump_trace(PCIe::BAR &bar, int count) {
 //=============================================================================
 // AXI Sniffer Functions (shared for slave and master)
 //=============================================================================
-void axi_dump_status(PCIe::BAR &bar, uint32_t base, const char *name) {
+void axi_dump_status(pcie::Bar &bar, uint32_t base, const char *name) {
   uint64_t status = bar.read64(base);
   uint64_t write_ptr = bar.read64(base + 0x008);
   uint64_t entry_count = bar.read64(base + 0x010);
@@ -301,11 +300,11 @@ void axi_dump_status(PCIe::BAR &bar, uint32_t base, const char *name) {
   printf("  ar_count:      %lu\n", ar_count);
 }
 
-void axi_clear(PCIe::BAR &bar, uint32_t base) { bar.write64(base, CTRL_CLEAR); }
+void axi_clear(pcie::Bar &bar, uint32_t base) { bar.write64(base, CTRL_CLEAR); }
 
-void axi_start(PCIe::BAR &bar, uint32_t base) { bar.write64(base, CTRL_START); }
+void axi_start(pcie::Bar &bar, uint32_t base) { bar.write64(base, CTRL_START); }
 
-void axi_stop(PCIe::BAR &bar, uint32_t base) { bar.write64(base, CTRL_STOP); }
+void axi_stop(pcie::Bar &bar, uint32_t base) { bar.write64(base, CTRL_STOP); }
 
 // AXI response code names
 const char *axi_resp_name(int resp) {
@@ -323,7 +322,7 @@ const char *axi_resp_name(int resp) {
   }
 }
 
-void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
+void axi_dump_trace(pcie::Bar &bar, uint32_t base, int depth, int entry_size,
                     const char *name, int count) {
   uint64_t entry_count = bar.read64(base + 0x010);
   int to_dump =
@@ -399,21 +398,21 @@ void axi_dump_trace(PCIe::BAR &bar, uint32_t base, int depth, int entry_size,
 //=============================================================================
 // Combined Functions
 //=============================================================================
-void start_all(PCIe::BAR &bar) {
+void start_all(pcie::Bar &bar) {
   pcie_start(bar);
   axi_start(bar, AXI_SLV_BASE);
   axi_start(bar, AXI_MST_BASE);
   printf("All 3 sniffers started.\n");
 }
 
-void stop_all(PCIe::BAR &bar) {
+void stop_all(pcie::Bar &bar) {
   pcie_stop(bar);
   axi_stop(bar, AXI_SLV_BASE);
   axi_stop(bar, AXI_MST_BASE);
   printf("All 3 sniffers stopped.\n");
 }
 
-void clear_all(PCIe::BAR &bar) {
+void clear_all(pcie::Bar &bar) {
   pcie_clear(bar);
   axi_clear(bar, AXI_SLV_BASE);
   axi_clear(bar, AXI_MST_BASE);
@@ -421,25 +420,25 @@ void clear_all(PCIe::BAR &bar) {
 }
 
 // Quiet versions for measurement loops
-void start_all_quiet(PCIe::BAR &bar) {
+void start_all_quiet(pcie::Bar &bar) {
   pcie_start(bar);
   axi_start(bar, AXI_SLV_BASE);
   axi_start(bar, AXI_MST_BASE);
 }
 
-void stop_all_quiet(PCIe::BAR &bar) {
+void stop_all_quiet(pcie::Bar &bar) {
   pcie_stop(bar);
   axi_stop(bar, AXI_SLV_BASE);
   axi_stop(bar, AXI_MST_BASE);
 }
 
-void clear_all_quiet(PCIe::BAR &bar) {
+void clear_all_quiet(pcie::Bar &bar) {
   pcie_clear(bar);
   axi_clear(bar, AXI_SLV_BASE);
   axi_clear(bar, AXI_MST_BASE);
 }
 
-void dump_all_status(PCIe::BAR &bar) {
+void dump_all_status(pcie::Bar &bar) {
   pcie_dump_status(bar);
   printf("\n");
   axi_dump_status(bar, AXI_SLV_BASE, "AXI Slave");
@@ -453,7 +452,7 @@ void dump_all_status(PCIe::BAR &bar) {
 //=============================================================================
 // Latency Measurement
 //=============================================================================
-void measure_latency(PCIe::BAR &bar) {
+void measure_latency(pcie::Bar &bar) {
   printf("=== Latency Measurement ===\n\n");
   printf("Directions: Host = CPU/system memory, FPGA = card\n\n");
 
@@ -570,7 +569,7 @@ void measure_latency(PCIe::BAR &bar) {
          "latency')\n");
 }
 
-void test_rw(PCIe::BAR &bar) {
+void test_rw(pcie::Bar &bar) {
   printf("=== Test: BAR Write + Read ===\n\n");
 
   clear_all(bar);
@@ -592,7 +591,7 @@ void test_rw(PCIe::BAR &bar) {
                  "AXI Slave", 20);
 }
 
-void self_test(PCIe::BAR &bar) {
+void self_test(pcie::Bar &bar) {
   printf("=== Self-Test ===\n\n");
 
   // Test RAM
@@ -662,7 +661,7 @@ struct TraceEntry {
   bool operator<(const TraceEntry &o) const { return cycles < o.cycles; }
 };
 
-void dump_merged_trace(PCIe::BAR &bar, int count) {
+void dump_merged_trace(pcie::Bar &bar, int count) {
   std::vector<TraceEntry> entries;
 
   // Collect PCIe entries
@@ -835,7 +834,7 @@ void dump_merged_trace(PCIe::BAR &bar, int count) {
 #define MSIX_PBA 0x8800
 #define MSIX_NUM_VEC 4
 
-void msix_dump(PCIe::BAR &bar) {
+void msix_dump(pcie::Bar &bar) {
   printf("=== MSI-X Table (BAR0 0x%04x) ===\n", MSIX_TABLE);
   printf("  vec | address            | data       | ctrl\n");
   for (int v = 0; v < MSIX_NUM_VEC; v++) {
@@ -874,43 +873,23 @@ void usage(const char *prog) {
 //=============================================================================
 // Main
 //=============================================================================
-int main(int argc, char *argv[]) {
+static int run(int argc, char *argv[]) {
   if (argc < 2) {
     usage(argv[0]);
     return 1;
   }
 
   std::string deviceStr = argv[1];
-  std::unique_ptr<PCIe::BAR> barPtr;
-  std::unique_ptr<PCIe::SimBAR> simBar;
-  std::unique_ptr<PCIe::Function> pf;
-
-  if (PCIe::isSimulationMode(deviceStr)) {
-    // Simulation mode - connect to sim_server
+  if (pcie::isSimSpec(deviceStr)) {
     printf("=== PCIe-AXI Bridge Debug (SIMULATION) ===\n\n");
-
-    simBar = std::make_unique<PCIe::SimBAR>(SIM_SOCKET_PATH);
-    if (!simBar->connect()) {
-      fprintf(stderr, "ERROR: Cannot connect to sim_server at %s\n",
-              SIM_SOCKET_PATH);
-      fprintf(stderr, "Make sure sim_server is running:\n");
-      fprintf(stderr, "  cd tb && ./sim_server -v\n");
-      return 1;
-    }
-    printf("Connected to simulation server\n\n");
-    barPtr = std::make_unique<PCIe::SimBARWrapper>(*simBar);
   } else {
-    // Hardware mode - use VFIO
     printf("=== PCIe-AXI Bridge Debug ===\n");
     printf("Device: %s\n\n", argv[1]);
-
-    pf = std::make_unique<PCIe::Function>(deviceStr);
-    auto &hwBar = *pf->BARs[0];
-    hwBar.map();
-    barPtr = std::make_unique<PCIe::HwBAR>(hwBar);
   }
-
-  PCIe::BAR &bar = *barPtr;
+  auto dev = pcie::Device::open(deviceStr);
+  pcie::Bar &bar = dev->bar(0);
+  if (dev->isSim())
+    printf("\n");
 
   const char *cmd = (argc > 2) ? argv[2] : "status";
   int count = (argc > 3) ? atoi(argv[3]) : 20;
@@ -950,4 +929,13 @@ int main(int argc, char *argv[]) {
   }
 
   return 0;
+}
+
+int main(int argc, char *argv[]) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception &e) {
+    fprintf(stderr, "ERROR: %s\n", e.what());
+    return 1;
+  }
 }

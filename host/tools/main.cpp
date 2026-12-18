@@ -1,5 +1,4 @@
-#include "pcie-util.h"
-#include "sim_protocol.h"
+#include "pcie_device.h"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -15,7 +14,7 @@
 #define DMA_LOCAL_ADDR 0x18 // 32-bit local (RAM) address
 #define DMA_LENGTH 0x20     // Transfer length
 
-int main(int argc, char *argv[]) {
+static int run(int argc, char *argv[]) {
   if (argc < 2) {
     printf("Usage: %s <pcie_device|sim>\n", argv[0]);
     printf("Example: %s 0000:b4:00.0\n", argv[0]);
@@ -24,31 +23,14 @@ int main(int argc, char *argv[]) {
   }
 
   std::string deviceStr = argv[1];
-  std::unique_ptr<PCIe::BAR> barPtr;
-  std::unique_ptr<PCIe::SimBAR> simBar;
-  std::unique_ptr<PCIe::Function> pf;
-
-  if (PCIe::isSimulationMode(deviceStr)) {
+  if (pcie::isSimSpec(deviceStr)) {
     printf("=== PCIe-to-AXI Bridge Test (SIMULATION) ===\n\n");
-
-    simBar = std::make_unique<PCIe::SimBAR>(SIM_SOCKET_PATH);
-    if (!simBar->connect()) {
-      fprintf(stderr, "ERROR: Cannot connect to sim_server\n");
-      return 1;
-    }
-    printf("Connected to simulation server\n\n");
-    barPtr = std::make_unique<PCIe::SimBARWrapper>(*simBar);
   } else {
     printf("=== PCIe-to-AXI Bridge Test ===\n");
     printf("Device: %s\n\n", argv[1]);
-
-    pf = std::make_unique<PCIe::Function>(deviceStr);
-    auto &hwBar = *pf->BARs[0];
-    hwBar.map();
-    barPtr = std::make_unique<PCIe::HwBAR>(hwBar);
   }
-
-  PCIe::BAR &bar = *barPtr;
+  auto dev = pcie::Device::open(deviceStr);
+  pcie::Bar &bar = dev->bar(0);
 
   //=========================================================================
   // Test 1: RAM write/read
@@ -121,7 +103,7 @@ int main(int argc, char *argv[]) {
 }
 
 // Debug register dump (call with --debug flag)
-void dump_debug_regs(PCIe::BAR &bar) {
+void dump_debug_regs(pcie::Bar &bar) {
   printf("\n=== Debug Register Dump (0x2000) ===\n");
 
   uint32_t status = bar.read32(0x2000);
@@ -153,4 +135,13 @@ void dump_debug_regs(PCIe::BAR &bar) {
   printf("\n  Cycle count: %u_%u\n", bar.read32(0x2044), bar.read32(0x2040));
   printf("  RX ready cycles: %u\n", bar.read32(0x2048));
   printf("  TX ready cycles: %u\n", bar.read32(0x204C));
+}
+
+int main(int argc, char *argv[]) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception &e) {
+    fprintf(stderr, "ERROR: %s\n", e.what());
+    return 1;
+  }
 }

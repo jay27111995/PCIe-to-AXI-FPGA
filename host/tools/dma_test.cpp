@@ -1,16 +1,17 @@
 //=============================================================================
-// dma_test.cpp - DMA test tool that works with simulation
+// dma_test.cpp - DMA test tool (hardware via vfio-pci, or "sim")
 //
-// This tests DMA transfers using either real hardware (VFIO) or simulation.
-// In simulation mode, it uses the simulated host memory in sim_server.
+// Polled transfers (done bit), MSI-X completed transfers (timed), and
+// sniffer-based latency / interrupt traces. The same code runs against the
+// hardware and the co-simulation through pcie::Device.
 //=============================================================================
-#include "pcie-util.h"
-#include "sim_protocol.h"
+#include "pcie_device.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <unistd.h>
 #include <vector>
 
 // DMA registers
@@ -25,10 +26,13 @@
 #define RAM_SIZE 4096
 #define CLOCK_PERIOD_NS 2 // 500 MHz
 
+using pcie::Bar;
+using pcie::DmaBuffer;
+
 //=============================================================================
 // Wait for DMA completion
 //=============================================================================
-bool wait_dma_done(PCIe::BAR &bar, int timeout_cycles = 10000) {
+bool wait_dma_done(Bar &bar, int timeout_cycles = 10000) {
   for (int i = 0; i < timeout_cycles; i++) {
     uint64_t status = bar.read64(DMA_STATUS);
     if (status & 2)
@@ -40,21 +44,14 @@ bool wait_dma_done(PCIe::BAR &bar, int timeout_cycles = 10000) {
 //=============================================================================
 // H2C Test: Host memory -> FPGA RAM
 //=============================================================================
-bool test_h2c(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
-              uint64_t iova, uint32_t size) {
+bool test_h2c(Bar &bar, DmaBuffer &buf, uint32_t size) {
   printf("\n=== H2C DMA Test (Host -> FPGA) ===\n");
-  printf("Size: %u bytes, IOVA: 0x%lx\n", size, iova);
+  printf("Size: %u bytes, IOVA: 0x%lx\n", size, buf.iova());
 
   // Setup: Write test pattern to host memory
   printf("Setting up host memory with test pattern...\n");
-  for (uint32_t i = 0; i < size; i += 8) {
-    uint64_t pattern = 0xAABBCCDD00000000ULL | i; // H2C pattern
-    if (simBar) {
-      simBar->dmaWrite(iova + i, pattern);
-    } else if (hostBuf) {
-      *((volatile uint64_t *)((uint8_t *)hostBuf + i)) = pattern;
-    }
-  }
+  for (uint32_t i = 0; i < size; i += 8)
+    buf.write64(i, 0xAABBCCDD00000000ULL | i); // H2C pattern
 
   // Clear destination RAM
   printf("Clearing FPGA RAM...\n");
@@ -64,7 +61,7 @@ bool test_h2c(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
 
   // Configure DMA
   printf("Configuring DMA...\n");
-  bar.write64(DMA_HOST_ADDR, iova);
+  bar.write64(DMA_HOST_ADDR, buf.iova());
   bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
   bar.write64(DMA_LENGTH, size);
 
@@ -111,10 +108,9 @@ bool test_h2c(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
 //=============================================================================
 // C2H Test: FPGA RAM -> Host memory
 //=============================================================================
-bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
-              uint64_t iova, uint32_t size) {
+bool test_c2h(Bar &bar, DmaBuffer &buf, uint32_t size) {
   printf("\n=== C2H DMA Test (FPGA -> Host) ===\n");
-  printf("Size: %u bytes, IOVA: 0x%lx\n", size, iova);
+  printf("Size: %u bytes, IOVA: 0x%lx\n", size, buf.iova());
 
   // Setup: Write test pattern to FPGA RAM
   printf("Setting up FPGA RAM with test pattern...\n");
@@ -125,17 +121,12 @@ bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
 
   // Clear host memory
   printf("Clearing host memory...\n");
-  if (simBar) {
-    for (uint32_t i = 0; i < size; i += 8) {
-      simBar->dmaWrite(iova + i, 0);
-    }
-  } else if (hostBuf) {
-    memset(hostBuf, 0, size);
-  }
+  for (uint32_t i = 0; i < size; i += 8)
+    buf.write64(i, 0);
 
   // Configure DMA
   printf("Configuring DMA...\n");
-  bar.write64(DMA_HOST_ADDR, iova);
+  bar.write64(DMA_HOST_ADDR, buf.iova());
   bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
   bar.write64(DMA_LENGTH, size);
 
@@ -161,15 +152,7 @@ bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
   bool ok = true;
   for (uint32_t i = 0; i < size; i += 8) {
     uint64_t expected = 0xDDCCBBAA00000000ULL | i;
-    uint64_t actual;
-    if (simBar) {
-      actual = simBar->dmaRead(iova + i);
-    } else if (hostBuf) {
-      actual = *((volatile uint64_t *)((uint8_t *)hostBuf + i));
-    } else {
-      printf("  [X] FAIL: No host buffer available\n");
-      return false;
-    }
+    uint64_t actual = buf.read64(i);
     if (actual != expected) {
       printf("  Mismatch at offset 0x%x: expected 0x%016lx, got 0x%016lx\n", i,
              expected, actual);
@@ -194,101 +177,132 @@ bool test_c2h(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
 // tool. For C2H the MSI-X MWr follows the data MWrs on the link, so PCIe
 // ordering guarantees the data is in host memory when the interrupt arrives;
 // the tool checks this before doing anything else. Hardware: vfio-pci
-// programs the MSI-X table; simulation: the tool programs it with 32-bit
-// writes the way the kernel does, and the sim reports the message cycle.
+// programs the MSI-X table; simulation: the sim backend programs it with
+// 32-bit writes the way the kernel does and reports the message cycle.
 //=============================================================================
 #define CTRL_START 0x1
 #define CTRL_C2H 0x2
 #define CTRL_IRQ_EN 0x4
 #define MSIX_TABLE 0x8000
 #define MSIX_PBA 0x8800
-#define SIM_MSI_ADDR 0xFEE00000u // x86 MSI window (what the kernel uses)
-#define SIM_MSI_DATA 0x00004021u
+#define DMA_VEC 0
 
-struct IrqCtx {
-  PCIe::Function *pf = nullptr;
-  PCIe::SimBAR *sim = nullptr;
+// The design's MSI-X Table/PBA live at BAR0 0x8000/0x8800. Refuse otherwise
+// (e.g. wrong IP offsets): the kernel would program the vector table into
+// whatever register block is there.
+static bool irq_setup(pcie::Device &dev) {
+  pcie::MsixLayout l = dev.msix().layout();
+  if (!l.present) {
+    printf("MSI-X: no MSI-X capability (bitstream before v3?)\n");
+    return false;
+  }
+  if (l.table_bar != 0 || l.table_off != MSIX_TABLE || l.pba_bar != 0 ||
+      l.pba_off != MSIX_PBA) {
+    printf("MSI-X: capability has Table BAR%u+0x%x, PBA BAR%u+0x%x; design "
+           "expects BAR0+0x%x / BAR0+0x%x - refusing to enable\n",
+           l.table_bar, l.table_off, l.pba_bar, l.pba_off, MSIX_TABLE,
+           MSIX_PBA);
+    return false;
+  }
+  dev.msix().enable(1);
+  printf("MSI-X enabled: %u vector(s) available, using vector %d\n", l.count,
+         DMA_VEC);
+  // Test hook: wait until a file exists, so a script can move the interrupt
+  // (/proc/irq/N/smp_affinity_list) before the measurement starts
+  if (const char *f = getenv("DMA_TEST_WAIT_FILE")) {
+    fflush(stdout);
+    for (int i = 0; i < 3000 && access(f, F_OK) != 0; i++)
+      usleep(10000);
+  }
+  return true;
+}
+
+// How the host learns that a transfer is complete
+enum class Completion {
+  Poll,     // read status.done over BAR0 until set (each read ~0.8 us)
+  Msix,     // MSI-X vector 0 (ctrl.irq_en), eventfd busy-polled
+  WriteBack // DMA writes a record to host memory (ctrl.wb_en), CPU polls it
 };
 
-static bool irq_setup(PCIe::BAR &bar, IrqCtx &c) {
-  if (!c.sim)
-    return c.pf && c.pf->enableMsix();
-  // What the kernel does: mask, program address/data with 32-bit writes,
-  // then unmask. Read back with 32-bit reads (1-DW completions).
-  bar.write32(MSIX_TABLE + 12, 1);
-  bar.write32(MSIX_TABLE + 0, SIM_MSI_ADDR);
-  bar.write32(MSIX_TABLE + 4, 0);
-  bar.write32(MSIX_TABLE + 8, SIM_MSI_DATA);
-  bar.write32(MSIX_TABLE + 12, 0);
-  uint32_t lo = bar.read32(MSIX_TABLE + 0), hi = bar.read32(MSIX_TABLE + 4);
-  uint32_t dat = bar.read32(MSIX_TABLE + 8), ctl = bar.read32(MSIX_TABLE + 12);
-  bool ok = lo == SIM_MSI_ADDR && hi == 0 && dat == SIM_MSI_DATA && ctl == 0;
-  printf("MSI-X vector 0: addr=0x%08x_%08x data=0x%08x ctrl=0x%x %s\n", hi, lo,
-         dat, ctl, ok ? "" : "(READBACK MISMATCH)");
-  return ok;
+static const char *completion_name(Completion m) {
+  return m == Completion::Poll   ? "poll done bit"
+         : m == Completion::Msix ? "MSI-X"
+                                 : "write-back";
 }
 
-// Wait for one interrupt; returns false on timeout
-static bool irq_wait(IrqCtx &c, uint64_t *sim_cycle, uint64_t *count) {
-  if (c.sim) {
-    uint32_t data = 0;
-    if (!c.sim->irqWait(2000000, &data, sim_cycle))
-      return false;
-    *count = 1;
-    if (data != SIM_MSI_DATA)
-      printf("  [!] MSI-X data 0x%08x, expected 0x%08x\n", data, SIM_MSI_DATA);
-    return data == SIM_MSI_DATA;
-  }
-  *count = c.pf->waitMsix(100000); // 100 ms
-  return *count > 0;
-}
+#define DMA_WB_ADDR 0x30       // completion record address
+#define WB_IOVA 0x100010000ULL // record page, next to the data buffer
+#define DMA_WB_SEQ 0x38        // completed transfers (read-only)
+#define CTRL_WB_EN 0x8
 
-static void host_store(PCIe::SimBAR *sim, void *buf, uint64_t iova,
-                       uint32_t off, uint64_t v) {
-  if (sim)
-    sim->dmaWrite(iova + off, v);
-  else
-    *((volatile uint64_t *)((uint8_t *)buf + off)) = v;
-}
-
-static uint64_t host_load(PCIe::SimBAR *sim, void *buf, uint64_t iova,
-                          uint32_t off) {
-  return sim ? sim->dmaRead(iova + off)
-             : *((volatile uint64_t *)((uint8_t *)buf + off));
-}
-
-// One interrupt-driven transfer. Returns false on any failure.
-static bool irq_transfer(PCIe::BAR &bar, IrqCtx &c, void *hostBuf,
-                         uint64_t iova, uint32_t size, bool c2h, int iter,
-                         double *host_us, double *sim_ns) {
+// One timed transfer: start write -> completion seen by the host.
+// Checks data (C2H: already in host memory at completion), done bit, record.
+static bool timed_transfer(pcie::Device &dev, DmaBuffer &buf, DmaBuffer *wb,
+                           uint32_t size, bool c2h, Completion mode, int iter,
+                           double *host_us, double *sim_ns) {
+  Bar &bar = dev.bar(0);
+  pcie::Msix &msix = dev.msix();
   uint64_t salt = (uint64_t)(iter & 0xFF) << 48;
   // Pattern in the source, zeros in the destination
   for (uint32_t i = 0; i < size; i += 8) {
     if (c2h) {
       bar.write64(RAM_BASE + i, 0xC2C20000000000ULL | salt | i);
-      host_store(c.sim, hostBuf, iova, i, 0);
+      buf.write64(i, 0);
     } else {
-      host_store(c.sim, hostBuf, iova, i, 0x4C4C0000000000ULL | salt | i);
+      buf.write64(i, 0x4C4C0000000000ULL | salt | i);
       bar.write64(RAM_BASE + i, 0);
     }
   }
-  bar.write64(DMA_HOST_ADDR, iova);
+  bar.write64(DMA_HOST_ADDR, buf.iova());
   bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
   bar.write64(DMA_LENGTH, size);
-  if (c.pf)
-    c.pf->drainMsix();
+  uint64_t ctrl = CTRL_START | (c2h ? CTRL_C2H : 0);
+  uint64_t exp_rec = 0;
+  if (mode == Completion::Msix) {
+    msix.drain(DMA_VEC);
+    ctrl |= CTRL_IRQ_EN;
+  } else if (mode == Completion::WriteBack) {
+    bar.write64(DMA_WB_ADDR, wb->iova());
+    wb->write64(0, 0);
+    uint64_t seq = bar.read64(DMA_WB_SEQ) & 0xFFFFFFFF;
+    exp_rec = (((seq + 1) & 0xFFFFFFFF) << 32) | (c2h ? 0x2 : 0) | 0x1;
+    ctrl |= CTRL_WB_EN;
+  } else {
+    bar.read64(DMA_STATUS); // clear a stale done latch
+  }
 
-  uint64_t sim_t0 = c.sim ? c.sim->getStatus() : 0, sim_t1 = 0, n = 0;
+  // DMA_TEST_FLUSH=1: drop the buffer from this CPU's caches before the
+  // transfer (NUMA / snoop experiments)
+  static const bool flush_bufs = getenv("DMA_TEST_FLUSH") != nullptr;
+  if (flush_bufs) {
+    buf.flush();
+    if (wb)
+      wb->flush();
+  }
+  uint64_t sim_t0 = dev.simCycle(), sim_t1 = 0, n = 1, rec = 0;
   auto t0 = std::chrono::high_resolution_clock::now();
-  bar.write64(DMA_CTRL, CTRL_START | CTRL_IRQ_EN | (c2h ? CTRL_C2H : 0));
-  bool got = irq_wait(c, &sim_t1, &n);
+  bar.write64(DMA_CTRL, ctrl);
+  bool got;
+  if (mode == Completion::Msix) {
+    n = msix.wait(DMA_VEC, 100000); // 100 ms
+    got = n > 0;
+    sim_t1 = msix.lastSimCycle();
+  } else if (mode == Completion::WriteBack) {
+    got = wb->waitChange(0, 0, 100000, &rec);
+    sim_t1 = wb->lastSimCycle();
+  } else {
+    got = wait_dma_done(bar);
+    sim_t1 = dev.simCycle();
+  }
   auto t1 = std::chrono::high_resolution_clock::now();
   *host_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-  *sim_ns = c.sim ? (double)(sim_t1 - sim_t0) * CLOCK_PERIOD_NS : 0;
+  *sim_ns = dev.isSim() ? (double)(sim_t1 - sim_t0) * CLOCK_PERIOD_NS : 0;
 
   if (!got) {
-    printf("  [X] iter %d: no MSI-X within timeout (status=0x%lx PBA=0x%lx)\n",
-           iter, bar.read64(DMA_STATUS), bar.read64(MSIX_PBA));
+    printf("  [X] iter %d: no %s completion within timeout (status=0x%lx "
+           "PBA=0x%lx)\n",
+           iter, completion_name(mode), bar.read64(DMA_STATUS),
+           bar.read64(MSIX_PBA));
     bar.write64(DMA_CTRL, 0);
     return false;
   }
@@ -296,26 +310,33 @@ static bool irq_transfer(PCIe::BAR &bar, IrqCtx &c, void *hostBuf,
     printf("  [!] iter %d: %lu messages signalled for one transfer\n", iter, n);
 
   bool ok = true;
-  // C2H: data must already be in host memory when the interrupt arrives
+  if (mode == Completion::WriteBack && rec != exp_rec) {
+    printf("  [X] iter %d: record 0x%016lx expected 0x%016lx\n", iter, rec,
+           exp_rec);
+    ok = false;
+  }
+  // C2H: data must already be in host memory when completion is seen
   if (c2h) {
     for (uint32_t i = 0; i < size; i += 8) {
       uint64_t exp = 0xC2C20000000000ULL | salt | i;
-      uint64_t got_v = host_load(c.sim, hostBuf, iova, i);
+      uint64_t got_v = buf.read64(i);
       if (got_v != exp) {
         printf("  [X] iter %d: host[0x%x]=0x%016lx expected 0x%016lx at "
-               "interrupt time\n",
+               "completion time\n",
                iter, i, got_v, exp);
         ok = false;
         break;
       }
     }
   }
-  // The engine must report done
-  uint64_t status = bar.read64(DMA_STATUS);
-  if (!(status & 2)) {
-    printf("  [X] iter %d: interrupt but status=0x%lx (done not set)\n", iter,
-           status);
-    ok = false;
+  // The engine must report done (polling already consumed the latch)
+  if (mode != Completion::Poll) {
+    uint64_t status = bar.read64(DMA_STATUS);
+    if (!(status & 2)) {
+      printf("  [X] iter %d: %s but status=0x%lx (done not set)\n", iter,
+             completion_name(mode), status);
+      ok = false;
+    }
   }
   bar.write64(DMA_CTRL, 0);
   if (!c2h) {
@@ -333,64 +354,127 @@ static bool irq_transfer(PCIe::BAR &bar, IrqCtx &c, void *hostBuf,
   return ok;
 }
 
-bool test_irq(PCIe::BAR &bar, IrqCtx &c, void *hostBuf, uint64_t iova,
-              uint32_t size, bool c2h, int iters) {
-  printf("\n=== %s DMA with MSI-X completion ===\n", c2h ? "C2H" : "H2C");
-  printf("Size: %u bytes, iterations: %d\n", size, iters);
-  std::vector<double> host_us, sim_ns;
+static bool irq_transfer(pcie::Device &dev, DmaBuffer &buf, uint32_t size,
+                         bool c2h, int iter, double *host_us, double *sim_ns) {
+  return timed_transfer(dev, buf, nullptr, size, c2h, Completion::Msix, iter,
+                        host_us, sim_ns);
+}
+
+struct Stats {
+  double mn = 0, avg = 0, mx = 0;
+  int n = 0;
+};
+
+static Stats stats_of(const std::vector<double> &v) {
+  Stats s;
+  if (v.empty())
+    return s;
+  s.mn = s.mx = v[0];
+  for (double x : v) {
+    s.mn = x < s.mn ? x : s.mn;
+    s.mx = x > s.mx ? x : s.mx;
+    s.avg += x;
+  }
+  s.avg /= v.size();
+  s.n = (int)v.size();
+  return s;
+}
+
+// iters transfers with one completion method; times in us (sim: sim time)
+static bool run_completion(pcie::Device &dev, DmaBuffer &buf, DmaBuffer *wb,
+                           uint32_t size, bool c2h, Completion mode, int iters,
+                           Stats *out) {
+  std::vector<double> t;
   int fails = 0;
   for (int it = 0; it < iters; it++) {
     double h = 0, sns = 0;
-    if (irq_transfer(bar, c, hostBuf, iova, size, c2h, it, &h, &sns)) {
-      host_us.push_back(h);
-      sim_ns.push_back(sns);
-    } else {
+    if (timed_transfer(dev, buf, wb, size, c2h, mode, it, &h, &sns))
+      t.push_back(dev.isSim() ? sns / 1000.0 : h);
+    else
+      fails++;
+  }
+  if (mode == Completion::Msix) {
+    // No stray messages after the last transfer
+    uint64_t extra = dev.msix().wait(DMA_VEC, dev.isSim() ? 40 : 1000);
+    if (extra) {
+      printf("  [X] %lu unexpected MSI-X message(s) after the last transfer\n",
+             extra);
       fails++;
     }
   }
-  // No stray messages after the last transfer
-  uint64_t extra = 0, cyc = 0;
-  if (c.sim) {
-    uint32_t d;
-    while (c.sim->irqWait(20000, &d, &cyc))
-      extra++;
-  } else {
-    extra = c.pf->waitMsix(1000);
-  }
-  if (extra) {
-    printf("  [X] %lu unexpected MSI-X message(s) after the last transfer\n",
-           extra);
-    fails++;
-  }
+  *out = stats_of(t);
+  return fails == 0;
+}
 
-  if (!host_us.empty()) {
-    auto stats = [](const std::vector<double> &v, double &mn, double &avg,
-                    double &mx) {
-      mn = mx = v[0];
-      avg = 0;
-      for (double x : v) {
-        mn = x < mn ? x : mn;
-        mx = x > mx ? x : mx;
-        avg += x;
-      }
-      avg /= v.size();
-    };
-    double mn, avg, mx;
-    if (c.sim) {
-      stats(sim_ns, mn, avg, mx);
+bool test_irq(pcie::Device &dev, DmaBuffer &buf, uint32_t size, bool c2h,
+              int iters) {
+  printf("\n=== %s DMA with MSI-X completion ===\n", c2h ? "C2H" : "H2C");
+  printf("Size: %u bytes, iterations: %d\n", size, iters);
+  Stats s;
+  bool ok =
+      run_completion(dev, buf, nullptr, size, c2h, Completion::Msix, iters, &s);
+  if (s.n) {
+    if (dev.isSim())
       printf("  Sim time, start write -> MSI-X at host: min %.0f / avg %.0f / "
              "max %.0f ns\n",
-             mn, avg, mx);
-    } else {
-      stats(host_us, mn, avg, mx);
+             s.mn * 1000, s.avg * 1000, s.mx * 1000);
+    else
       printf("  Host time, start write -> MSI-X seen: min %.2f / avg %.2f / "
              "max %.2f us\n",
-             mn, avg, mx);
+             s.mn, s.avg, s.mx);
+  }
+  printf("  %s (%d/%d transfers OK%s)\n", ok ? "[OK] PASS" : "[X] FAIL", s.n,
+         iters, c2h ? ", data visible at interrupt" : "");
+  return ok;
+}
+
+bool test_wb(pcie::Device &dev, DmaBuffer &buf, DmaBuffer &wb, uint32_t size,
+             bool c2h, int iters) {
+  printf("\n=== %s DMA with write-back completion ===\n", c2h ? "C2H" : "H2C");
+  printf("Size: %u bytes, iterations: %d, record at IOVA 0x%lx\n", size, iters,
+         wb.iova());
+  Stats s;
+  bool ok = run_completion(dev, buf, &wb, size, c2h, Completion::WriteBack,
+                           iters, &s);
+  if (s.n) {
+    if (dev.isSim())
+      printf("  Sim time, start write -> record in host memory: min %.0f / "
+             "avg %.0f / max %.0f ns\n",
+             s.mn * 1000, s.avg * 1000, s.mx * 1000);
+    else
+      printf("  Host time, start write -> record seen: min %.2f / avg %.2f / "
+             "max %.2f us\n",
+             s.mn, s.avg, s.mx);
+  }
+  printf("  %s (%d/%d transfers OK%s)\n", ok ? "[OK] PASS" : "[X] FAIL", s.n,
+         iters, c2h ? ", data visible at record" : "");
+  return ok;
+}
+
+// Same transfer, three completion methods, back to back
+bool test_compare(pcie::Device &dev, DmaBuffer &buf, DmaBuffer &wb,
+                  uint32_t size, int iters, bool have_msix) {
+  bool ok = true;
+  for (int d = 0; d < 2; d++) {
+    bool c2h = d == 1;
+    printf("\n=== %s %u B: completion methods, %d iterations (%s) ===\n",
+           c2h ? "C2H" : "H2C", size, iters,
+           dev.isSim() ? "sim time" : "host wall clock");
+    printf("  %-14s %9s %9s %9s   (us)\n", "method", "min", "avg", "max");
+    for (Completion m :
+         {Completion::Poll, Completion::Msix, Completion::WriteBack}) {
+      if (m == Completion::Msix && !have_msix) {
+        printf("  %-14s (MSI-X not available)\n", completion_name(m));
+        continue;
+      }
+      Stats s;
+      bool r = run_completion(dev, buf, &wb, size, c2h, m, iters, &s);
+      ok &= r;
+      printf("  %-14s %9.2f %9.2f %9.2f   %s\n", completion_name(m), s.mn,
+             s.avg, s.mx, r ? "" : "[X] FAIL");
     }
   }
-  bool ok = fails == 0;
-  printf("  %s (%d/%d transfers OK%s)\n", ok ? "[OK] PASS" : "[X] FAIL",
-         (int)host_us.size(), iters, c2h ? ", data visible at interrupt" : "");
+  printf("\n  %s\n", ok ? "[OK] PASS" : "[X] FAIL");
   return ok;
 }
 
@@ -409,7 +493,12 @@ void usage(const char *prog) {
   printf("  c2h_irq    C2H with MSI-X completion (timed, iterations)\n");
   printf("  irq        Both, with MSI-X completion\n");
   printf("  irq_trace  One MSI-X transfer per direction, FPGA vs. host time\n");
+  printf("  h2c_wb     H2C, completion by write-back record (timed)\n");
+  printf("  c2h_wb     C2H, completion by write-back record (timed)\n");
+  printf("  wb         Both, with write-back completion\n");
+  printf("  compare    Poll vs. MSI-X vs. write-back, both directions\n");
   printf("\nDefault size: 64 bytes, iterations: 10\n");
+  printf("IOMMU backend: PCIE_IOMMU=auto|iommufd|container (hardware)\n");
   printf("Example: %s sim all 256\n", prog);
 }
 
@@ -423,28 +512,21 @@ void usage(const char *prog) {
 #define PCIE_DEPTH 32
 #define PCIE_ENTRY_SIZE 64
 
-static void pcie_clear(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, 4); }
-static void pcie_start(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, 1); }
-static void pcie_stop(PCIe::BAR &bar) { bar.write64(PCIE_STATUS, 2); }
+static void pcie_clear(Bar &bar) { bar.write64(PCIE_STATUS, 4); }
+static void pcie_start(Bar &bar) { bar.write64(PCIE_STATUS, 1); }
+static void pcie_stop(Bar &bar) { bar.write64(PCIE_STATUS, 2); }
 
 //=============================================================================
 // Latency Test: Measure FPGA→Host→FPGA DMA read latency
 //=============================================================================
-void test_latency(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
-                  uint64_t iova, uint32_t size) {
+void test_latency(Bar &bar, DmaBuffer &buf, uint32_t size) {
   printf("\n=== FPGA→Host→FPGA DMA Latency Test ===\n");
   printf("Measures: MRd TX → CplD RX (host memory read as seen by FPGA)\n");
   printf("Size: %u bytes\n\n", size);
 
   // Set up host memory with test pattern
-  for (uint32_t i = 0; i < size; i += 8) {
-    uint64_t pattern = 0x1122334455667788ULL;
-    if (simBar) {
-      simBar->dmaWrite(iova + i, pattern);
-    } else if (hostBuf) {
-      *((volatile uint64_t *)((uint8_t *)hostBuf + i)) = pattern;
-    }
-  }
+  for (uint32_t i = 0; i < size; i += 8)
+    buf.write64(i, 0x1122334455667788ULL);
 
   // Do one H2C transfer with sniffer capture
   printf("Running H2C DMA transfer with sniffer capture...\n\n");
@@ -459,7 +541,7 @@ void test_latency(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
   pcie_start(bar);
 
   // Configure and start H2C DMA
-  bar.write64(DMA_HOST_ADDR, iova);
+  bar.write64(DMA_HOST_ADDR, buf.iova());
   bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
   bar.write64(DMA_LENGTH, size);
   bar.write64(DMA_CTRL, 0x1); // start H2C
@@ -536,18 +618,18 @@ void test_latency(PCIe::BAR &bar, PCIe::SimBAR *simBar, void *hostBuf,
 //=============================================================================
 #define PCIE_TRACE_DEPTH 128 // pcie_sniffer DEPTH
 
-bool test_irq_trace(PCIe::BAR &bar, IrqCtx &c, void *hostBuf, uint64_t iova,
-                    uint32_t size, bool c2h) {
+bool test_irq_trace(pcie::Device &dev, DmaBuffer &buf, uint32_t size,
+                    bool c2h) {
+  Bar &bar = dev.bar(0);
   printf("\n=== %s %u B with MSI-X: FPGA vs. host time ===\n",
          c2h ? "C2H" : "H2C", size);
   double host_us = 0, sim_ns = 0;
   // Warm-up transfer (IOTLB, caches), not traced
-  if (!irq_transfer(bar, c, hostBuf, iova, size, c2h, 0, &host_us, &sim_ns))
+  if (!irq_transfer(dev, buf, size, c2h, 0, &host_us, &sim_ns))
     return false;
   pcie_clear(bar);
   pcie_start(bar);
-  bool ok =
-      irq_transfer(bar, c, hostBuf, iova, size, c2h, 1, &host_us, &sim_ns);
+  bool ok = irq_transfer(dev, buf, size, c2h, 1, &host_us, &sim_ns);
   pcie_stop(bar);
   if (!ok)
     return false;
@@ -596,7 +678,7 @@ bool test_irq_trace(PCIe::BAR &bar, IrqCtx &c, void *hostBuf, uint64_t iova,
          c2h ? "data MWr TX" : "CplD RX    ",
          (t_last - t_start) * CLOCK_PERIOD_NS, n_data);
   printf("    MSI-X MWr TX           +%.0f ns\n", fpga_ns);
-  if (c.sim) {
+  if (dev.isSim()) {
     printf("  Sim: start write issue -> MSI-X at host: %.0f ns\n", sim_ns);
   } else {
     printf("  Host wall clock, start write -> MSI-X seen: %.2f us\n", host_us);
@@ -610,7 +692,7 @@ bool test_irq_trace(PCIe::BAR &bar, IrqCtx &c, void *hostBuf, uint64_t iova,
 //=============================================================================
 // Main
 //=============================================================================
-int main(int argc, char *argv[]) {
+static int run(int argc, char *argv[]) {
   if (argc < 2) {
     usage(argv[0]);
     return 1;
@@ -628,53 +710,18 @@ int main(int argc, char *argv[]) {
     size = RAM_SIZE;
   }
 
-  std::unique_ptr<PCIe::BAR> barPtr;
-  std::unique_ptr<PCIe::SimBAR> simBar;
-  std::unique_ptr<PCIe::Function> pf;
-  PCIe::SimBAR *simBarRaw = nullptr;
-  void *hostDmaBuf = nullptr;
+  // Fixed IOVAs for DMA: data buffer, completion record page
+  const uint64_t iova = 0x100000000ULL; // 4GB mark
 
-  // Fixed IOVA for DMA
-  uint64_t iova = 0x100000000ULL; // 4GB mark
-
-  if (PCIe::isSimulationMode(deviceStr)) {
-    printf("=== DMA Test (SIMULATION) ===\n\n");
-
-    simBar = std::make_unique<PCIe::SimBAR>(SIM_SOCKET_PATH);
-    if (!simBar->connect()) {
-      fprintf(stderr, "ERROR: Cannot connect to sim_server\n");
-      return 1;
-    }
-    printf("Connected to simulation server\n");
-
-    // Map simulated DMA memory
-    if (!simBar->dmaMap(iova, RAM_SIZE)) {
-      fprintf(stderr, "ERROR: Failed to map DMA memory\n");
-      return 1;
-    }
-    printf("Mapped simulated DMA memory at IOVA 0x%lx\n\n", iova);
-
-    barPtr = std::make_unique<PCIe::SimBARWrapper>(*simBar);
-    simBarRaw = simBar.get();
-  } else {
-    printf("=== DMA Test ===\n");
+  bool sim = pcie::isSimSpec(deviceStr);
+  printf(sim ? "=== DMA Test (SIMULATION) ===\n\n" : "=== DMA Test ===\n");
+  if (!sim)
     printf("Device: %s\n\n", argv[1]);
-
-    pf = std::make_unique<PCIe::Function>(deviceStr);
-    auto &hwBar = *pf->BARs[0];
-    hwBar.map();
-    barPtr = std::make_unique<PCIe::HwBAR>(hwBar);
-
-    // Create real DMA memory area
-    hostDmaBuf = pf->createDmaArea(RAM_SIZE, iova);
-    if (!hostDmaBuf) {
-      fprintf(stderr, "ERROR: Failed to create DMA area\n");
-      return 1;
-    }
-    printf("Created DMA buffer at VA %p, IOVA 0x%lx\n\n", hostDmaBuf, iova);
-  }
-
-  PCIe::BAR &bar = *barPtr;
+  auto dev = pcie::Device::open(deviceStr);
+  Bar &bar = dev->bar(0);
+  auto buf = dev->allocDma(RAM_SIZE, iova);
+  printf("DMA buffer: IOVA 0x%lx, %zu bytes (%s)\n\n", buf->iova(), buf->size(),
+         dev->backend().c_str());
 
   if (strcmp(cmd, "regs") == 0) {
     printf("=== DMA Register Test ===\n");
@@ -694,41 +741,48 @@ int main(int argc, char *argv[]) {
     printf("  %s\n", ok ? "[OK] PASS" : "[X] FAIL");
     return ok ? 0 : 1;
   } else if (strcmp(cmd, "h2c") == 0) {
-    return test_h2c(bar, simBarRaw, hostDmaBuf, iova, size) ? 0 : 1;
+    return test_h2c(bar, *buf, size) ? 0 : 1;
   } else if (strcmp(cmd, "c2h") == 0) {
-    return test_c2h(bar, simBarRaw, hostDmaBuf, iova, size) ? 0 : 1;
+    return test_c2h(bar, *buf, size) ? 0 : 1;
   } else if (strcmp(cmd, "latency") == 0) {
-    test_latency(bar, simBarRaw, hostDmaBuf, iova, size);
+    test_latency(bar, *buf, size);
     return 0;
   } else if (strcmp(cmd, "irq_trace") == 0) {
-    IrqCtx ic;
-    ic.pf = pf.get();
-    ic.sim = simBarRaw;
-    if (!irq_setup(bar, ic)) {
+    if (!irq_setup(*dev)) {
       printf("  [X] FAIL: cannot enable MSI-X\n");
       return 1;
     }
-    bool ok = test_irq_trace(bar, ic, hostDmaBuf, iova, size, false);
-    ok &= test_irq_trace(bar, ic, hostDmaBuf, iova, size, true);
+    bool ok = test_irq_trace(*dev, *buf, size, false);
+    ok &= test_irq_trace(*dev, *buf, size, true);
     return ok ? 0 : 1;
   } else if (strcmp(cmd, "h2c_irq") == 0 || strcmp(cmd, "c2h_irq") == 0 ||
              strcmp(cmd, "irq") == 0) {
-    IrqCtx ic;
-    ic.pf = pf.get();
-    ic.sim = simBarRaw;
-    if (!irq_setup(bar, ic)) {
+    if (!irq_setup(*dev)) {
       printf("  [X] FAIL: cannot enable MSI-X\n");
       return 1;
     }
     bool ok = true;
     if (strcmp(cmd, "c2h_irq") != 0)
-      ok &= test_irq(bar, ic, hostDmaBuf, iova, size, false, iters);
+      ok &= test_irq(*dev, *buf, size, false, iters);
     if (strcmp(cmd, "h2c_irq") != 0)
-      ok &= test_irq(bar, ic, hostDmaBuf, iova, size, true, iters);
+      ok &= test_irq(*dev, *buf, size, true, iters);
     return ok ? 0 : 1;
+  } else if (strcmp(cmd, "h2c_wb") == 0 || strcmp(cmd, "c2h_wb") == 0 ||
+             strcmp(cmd, "wb") == 0) {
+    auto wb = dev->allocDma(4096, WB_IOVA);
+    bool ok = true;
+    if (strcmp(cmd, "c2h_wb") != 0)
+      ok &= test_wb(*dev, *buf, *wb, size, false, iters);
+    if (strcmp(cmd, "h2c_wb") != 0)
+      ok &= test_wb(*dev, *buf, *wb, size, true, iters);
+    return ok ? 0 : 1;
+  } else if (strcmp(cmd, "compare") == 0) {
+    auto wb = dev->allocDma(4096, WB_IOVA);
+    bool have_msix = irq_setup(*dev);
+    return test_compare(*dev, *buf, *wb, size, iters, have_msix) ? 0 : 1;
   } else if (strcmp(cmd, "all") == 0) {
-    bool h2c_ok = test_h2c(bar, simBarRaw, hostDmaBuf, iova, size);
-    bool c2h_ok = test_c2h(bar, simBarRaw, hostDmaBuf, iova, size);
+    bool h2c_ok = test_h2c(bar, *buf, size);
+    bool c2h_ok = test_c2h(bar, *buf, size);
 
     printf("\n=== Summary ===\n");
     printf("H2C: %s\n", h2c_ok ? "PASS" : "FAIL");
@@ -738,6 +792,15 @@ int main(int argc, char *argv[]) {
   } else {
     printf("Unknown command: %s\n", cmd);
     usage(argv[0]);
+    return 1;
+  }
+}
+
+int main(int argc, char *argv[]) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception &e) {
+    fprintf(stderr, "ERROR: %s\n", e.what());
     return 1;
   }
 }

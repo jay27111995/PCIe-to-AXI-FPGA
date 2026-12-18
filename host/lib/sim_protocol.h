@@ -1,5 +1,5 @@
 // sim_protocol.h - Shared protocol definitions for co-simulation
-// Used by both host tools (pcie-util.cpp) and Verilator testbench
+// Used by both host tools (sim_device.cpp) and Verilator testbench
 // (sim_server.cpp)
 
 #ifndef SIM_PROTOCOL_H
@@ -27,6 +27,10 @@ enum SimCmd : uint32_t {
                           //   req.offset = timeout in cycles (0 = 1 ms)
                           //   resp.data = cycle the message reached the host
                           //   resp.reserved = message data
+  SIM_CMD_MEM_WAIT = 13,  // Wait until host memory QW at iova != req.data
+                          //   (e.g. a DMA completion record)
+                          //   req.reserved[1] = timeout in cycles (0 = 1 ms)
+                          //   resp.data = cycle the new value landed
 };
 
 // Status codes

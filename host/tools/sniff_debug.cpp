@@ -1,5 +1,5 @@
 // Simple sniffer register debug - new memory map
-#include "pcie-util.h"
+#include "pcie_device.h"
 #include <cstdio>
 
 int main(int argc, char *argv[]) {
@@ -8,9 +8,8 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  PCIe::Function pf(argv[1]);
-  auto &bar = *pf.BARs[0];
-  bar.map();
+  auto dev = pcie::Device::open(argv[1]);
+  pcie::Bar &bar = dev->bar(0);
 
   printf("=== Sniffer Debug (New Memory Map) ===\n\n");
 
