@@ -1,8 +1,9 @@
-# Variable-Length TLPs (up to 128 B)
+# Variable-Length TLPs (up to 512 B)
 
 Design notes for moving the bridge from fixed 32 B single-beat TLPs to
-exact-length TLPs of 1 byte up to 128 B (four 256-bit segments), with
-byte-exact strobes. Measurements stay in [Performance](performance.md);
+exact-length TLPs of 1 byte up to 128 B (four 256-bit segments, v4), with
+byte-exact strobes, and then to 512 B with TX credit checks
+([v5](#v5-512-b-tlps-and-tx-credits)). Measurements stay in [Performance](performance.md);
 this page holds the rules, the decisions and the status.
 
 Sources: PCI Express Base Specification 6.0 ("PCIe 6.0" below, page numbers
@@ -67,7 +68,7 @@ Consequence: RX must handle a TLP that starts on any segment and wraps into the 
 | 6 | Build, hardware: n-1 first, odd and unaligned sizes, 64 B BAR read (with agreement), pinned measurements | **done** on 0x1D (v4) except the 64 B BAR read (not retried) and misaligned refusal (simulation only); results in [Performance](performance.md#design-v4-build-0x1d-variable-length-tlps-up-to-128-b) |
 
 Not in this phase: multiple outstanding reads, a wider AXI path (64-bit AXI
-caps at 4 GB/s at 500 MHz), TLPs over 128 B.
+caps at 4 GB/s at 500 MHz), TLPs over 128 B (done in v5, below).
 
 ## Risks
 
@@ -78,3 +79,82 @@ caps at 4 GB/s at 500 MHz), TLPs over 128 B.
 - The single-beat path stays supported as a special case so the existing 21
   tests and the MSI-X / write-back paths keep working (they do, with tests 7,
   8, 9, 15 and 19 updated for RCB completions and 128 B TLPs).
+
+## v5: 512 B TLPs and TX credits
+
+### Limits
+
+| Limit | Value | Source |
+|-------|-------|--------|
+| PCIe Max_Payload_Size encodings | 128 B to 4096 B | PCIe 6.0 7.5.3.3, Device Capabilities, p.955 |
+| R-Tile MPS | up to **512 B**; parameter choices 128 / 256 / 512 B (ours: 512) | UG §1 p.7; Table 91 (Device Capabilities) about p.153; `fpga/pcie_bridge.tcl` `core16_virtual_maxpayload_size_hwtcl {512}` |
+| R-Tile MRRS | up to 4096 B | UG §1 p.7 |
+| Root port 0000:b0:02.0 | DevCap MaxPayload 512 B, DevCtl MaxReadReq 4096 B | `lspci -vv` |
+| Endpoint 0000:b1:00.0 | MPS 512 B, **MRRS 512 B** | `lspci -vv` |
+
+512 B is the largest TLP for both the IP and this host. Reads of 512 B
+are within the endpoint's MRRS, so no setting has to change.
+
+### TX credits (UG 4.3.1.2.3, p.76; 4.3.1.2.5, p.80)
+
+The application is the source of its TX TLPs and must only start one when
+the link partner has buffer space: one header credit and ceil(len / 16 B)
+data credits of its type (P: MWr and MSI-X; NP: MRd; CPL: CplD). The IP
+reports them on `tx_st_hcrdt_*` / `tx_st_dcrdt_*`: during init (`*_init`
+high, acked by the application) updates carry the initial grant in packed
+counts (header 2 bits per type, at most 3 per cycle; data 4 bits, at most
+15); one update of 0 during init means infinite. Later updates return
+credits. Up to v4 the design tracked only CPL credits and never checked
+them. With 512 B MWrs (32 data credits each) an unchecked design would run
+past a finite grant four times sooner.
+
+### Decisions
+
+1. **TLP size 512 B** (64 beats of 8 B): DMA `burst_len` 1-64, default 64.
+   The split rule is unchanged (4 KB, optional align64).
+2. **TX in beats:** the bridge hands `tx_rl_adapter` one 1024-bit beat
+   per handshake; a 512 B TLP is 4 beats (first with header and SOP, last
+   with EOP). The adapter is a store-and-forward beat FIFO (8 beats, two
+   512 B TLPs): a TLP only starts on the link when all its beats are
+   buffered, so valid only drops between SOP and EOP when readyLatency
+   forbids a beat (`tx_st_ready` was low), which UG 4.3.1.4.1 allows.
+   Rejected: building the whole TLP in one 4096-bit transfer (width), and
+   streaming beats as the AXI data arrives (valid would drop while the IP
+   is ready).
+3. **Credit check in the TX arbiter (bridge)**, not in the adapter: a
+   source (MRd, MWr, MSI-X, BAR CplD) is only picked when its type has the
+   credits, so a P TLP waiting for credits does not block an MRd. Credits
+   are taken when the TLP is handed to the adapter (a few cycles before the
+   IP sees it, which is conservative).
+   The checks are registered: on build 0x1E the combinational compare
+   (MWr geometry -> data credits -> source select -> `rx_st_ready` -> the
+   64-entry read buffer enables) failed setup by 0.576 ns. The registered
+   checks use a worst-case need from stable values (MWr ceil(beats / 2),
+   CplD 4) and no source is picked in the two cycles after a `tx_use`, until
+   the counters have taken it; the exact need is still what is consumed.
+4. **Before TX credit init has finished** a type's TLPs are allowed and
+   counted (`0x48`): blocking them would also block BAR read completions if
+   the IP never ran the init, leaving no way to read the debug registers.
+5. **Re-init** (init high again after it finished) restarts that type's
+   tracking (UG 4.3.1.2.2 allows it when both sides are idle).
+6. **Debug registers** `0x40` (per type: init done, infinite, header and
+   data credits held) and `0x48` (TLPs sent before credit init), shown by
+   `dma_test credits`.
+7. **Model first:** `rtile::TxCredits` (IP side) runs the init protocol,
+   grants finite or infinite credits, returns them after a delay and flags
+   any TLP started without enough credits (sim_server `-txcrdt H D`,
+   tb_rtile test 30).
+
+### Plan and status
+
+| Step | Content | Status |
+|------|---------|--------|
+| 1 | Model: TX credits (init, packed counts, infinite, release), TLP checker limit 512 B | **done** (`run_rtile_model.sh` 44/44; with tight credits the v4 RTL is flagged: CPL TLPs without a header credit) |
+| 2 | RTL: `rtile_crdt` P/NP/CPL tracking, bridge credit-gated arbiter, 64-beat MRd/MWr buffers, multi-beat MWr, `tx_rl_adapter` store-and-forward, DMA 64-beat chunks, registers 0x40/0x48 | **done** |
+| 3 | Tests: `run_crdt.sh` (13), `tb_rtile` tests 28-30 (512 B TLPs and `burst_len`, TX backpressure inside multi-beat TLPs, finite credits with re-init), co-sim with finite credits and backpressure | **done** (30/30; mutation with the credit check removed is caught by test 30) |
+| 4 | Build, hardware: n-1 with `burst_len` 16 (v4) and 4 (v3), then 512 B; `dma_test credits` to see what the root port grants; measure 128 B vs 512 B | **done** on 0x21 (0x1E-0x20 failed timing); root port grants finite P / NP, infinite CPL; results in [Performance](performance.md#design-v5-build-0x21-512-b-tlps-tx-credit-checks) |
+
+Timing: 0x21 meets setup with 0.000 ns slack (worst path: RX FIFO output
+to the read buffer write mask). The next RTL change will likely need
+another pipeline stage.
+

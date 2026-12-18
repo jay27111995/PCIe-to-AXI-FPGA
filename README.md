@@ -7,7 +7,8 @@ Intel Agilex 7 R-Tile (PCIe Gen5 x16).
 
 - **PCIe Gen5 x16** via Intel R-Tile hard IP
 - **Bidirectional DMA** between host memory and FPGA local RAM, byte-exact
-  lengths (1 B - 4 KB) in variable-length TLPs of up to 128 B
+  lengths (1 B - 4 KB) in variable-length TLPs of up to 512 B, with R-Tile
+  TX credit checks
 - **MSI-X interrupt** or **completion write-back** on DMA completion
 - **BAR reads** up to 4KB, completions split at the 64 B RCB
 - **Three debug sniffers** with shared timestamp for trace correlation
@@ -18,7 +19,7 @@ Intel Agilex 7 R-Tile (PCIe Gen5 x16).
 ### Simulation
 
 ```bash
-cd tb && ./run.sh           # Run all 27 integration tests
+cd tb && ./run.sh           # Run all 30 integration tests
 cd tb && ./run_tests.sh     # Run regression + benchmarks
 ```
 
@@ -78,7 +79,7 @@ sudo ./dma_test 0000:b1:00.0 h2c 64
 
 | Test Suite | Result |
 |------------|--------|
-| Integration tests | 27/27 PASS |
+| Integration tests | 30/30 PASS |
 | DMA burst tests | 13/13 PASS |
 | Regression tests | 7/7 PASS |
 | MSI-X table unit tests | 9/9 PASS |

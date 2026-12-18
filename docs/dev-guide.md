@@ -46,6 +46,7 @@ Test individual modules in isolation with dedicated testbenches.
 | DMA Engine | `./run_dma_burst_test.sh` | Tests DMA H2C/C2H with various burst lengths |
 | MSI-X Table | `./run_msix_table.sh` | Tests msix_table.sv (mask, PBA, priority) |
 | R-Tile model | `./run_rtile_model.sh` | Segment model and TLP checker used by sim_server (no RTL) |
+| Credit manager | `./run_crdt.sh` | rtile_crdt.sv: RX init, TX credits (init, finite/infinite, consume/return, before init, re-init) (13 checks) |
 | RX segment FIFO | `./run_rx_fifo.sh` | rx_seg_fifo.sv: worst-case readyLatency source, single- and multi-segment TLPs (6 tests) |
 
 **When to update:**
@@ -59,7 +60,7 @@ Test the complete system with PCIe TLP simulation.
 
 | Test | Command | Description |
 |------|---------|-------------|
-| Integration | `./run.sh` | 27 end-to-end tests via tb_rtile.cpp |
+| Integration | `./run.sh` | 30 end-to-end tests via tb_rtile.cpp |
 
 **Tests included:**
 1. RAM write/read
@@ -89,6 +90,9 @@ Test the complete system with PCIe TLP simulation.
 25. Misaligned offsets refused (status error, write-back error bit)
 26. H2C with random and whole-request host completions
 27. align64 chunking
+28. 512 B TLPs and burst_len
+29. TX backpressure inside multi-beat TLPs
+30. Finite TX credits (re-init), credit status register
 
 **When to update:**
 - When changing signal encoding or trace formats
@@ -139,7 +143,7 @@ cd tb/
 ./run_rtile_model.sh      # R-Tile model / TLP checker
 
 # Integration tests  
-./run.sh                  # Full system tests (27 tests)
+./run.sh                  # Full system tests (30 tests)
 
 # Full regression
 ./run_tests.sh            # Everything + benchmarks
@@ -286,7 +290,7 @@ Expected output: All tests pass with 0 failures.
 
 ### Performance Improvements (see [Performance](performance.md))
 
-1. **Larger TLPs** - 128 B variable-length TLPs done ([Variable-Length TLPs](variable-tlp.md)); 256/512 B (multi-cycle TX) later
+1. **Larger TLPs** - 128 B variable-length TLPs (v4), 512 B multi-beat TLPs with TX credit checks (v5) ([Variable-Length TLPs](variable-tlp.md)); 512 B is the R-Tile and host limit
 2. **Multiple outstanding transactions** - Issue multiple MRd requests with tag tracking
 3. **Wider datapath** - Use 512-bit AVST native interface instead of 64-bit AXI
 4. **Scatter-gather DMA** - Descriptor-based transfers for zero-copy I/O

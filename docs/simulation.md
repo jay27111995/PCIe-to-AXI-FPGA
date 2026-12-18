@@ -16,7 +16,7 @@ module load verilator/5.024  # If using modules
 ./run.sh
 ```
 
-Runs 27 tests:
+Runs 30 tests:
 1. RAM write/read
 2. RAM multiple addresses
 3. Debug register read
@@ -47,9 +47,17 @@ Runs 27 tests:
     `status[2]` error, done, error bit in the write-back record, no TLPs
 26. H2C with random RCB-multiple and whole-request host completions
 27. `align64` (`ctrl[4]`): first TLP ends on a 64 B boundary
+28. 512 B TLPs (4 KB = 8 TLPs of 512 B, multi-beat MWr) and `burst_len`
+    4 / 16 / 33 / 64 / 100 (clamped to 64)
+29. TX backpressure: `tx_st_ready` low 40 % of cycles inside multi-beat TLPs
+30. Finite TX credits after a credit re-init (P: 2 headers / 40 data, one
+    512 B MWr at a time; NP 1; CPL 2 / 8), status register 0x40, back to
+    infinite
 
 Every TLP the design sends goes through the checker in `tb/rtile_model.h`
-(MPS, 128 B limit, read request size, 4 KB, byte enables, 3DW/4DW format).
+(MPS, 512 B limit, read request size, 4 KB, byte enables, 3DW/4DW format)
+and against the TX credits the R-Tile side model (`rtile::TxCredits`)
+granted.
 Host completions are split at every RCB multiple by default; test 26 uses the
 other policies. The VCD is written only with `TB_VCD=1 ./run.sh` (it reaches
 hundreds of MB).
@@ -75,7 +83,7 @@ coalescing, read-only PBA.
 ```
 
 Tests `tb/rtile_model.h`, the segment model and TLP checker that `sim_server`
-uses (rules and sources in [Variable-Length TLPs](variable-tlp.md)). 35 checks:
+uses (rules and sources in [Variable-Length TLPs](variable-tlp.md)). 44 checks:
 - TX packing round trip for every length 1..128 DW, SOP only on st0/st2, EOP
   on the segment the length dictates
 - RX packing of random mixes: TLPs start on every segment, wrap into the next
@@ -88,6 +96,10 @@ uses (rules and sources in [Variable-Length TLPs](variable-tlp.md)). 35 checks:
 - byte-enable aware host memory writes
 - host completion splitting (PCIe 6.0 2.3.1.1) for RCB 64/128, MPS
   128/256/512 and all three policies
+- TX credits, IP side: init protocol (packed counts, at most 3 / 15 per
+  cycle, init drops 2 cycles after the last update), infinite = one update
+  of 0, a 512 B MWr takes 32 data credits, NP / CPL counted separately,
+  returned credits, TLP before init flagged
 
 ### DMA Burst Tests
 
@@ -162,6 +174,9 @@ cd host
 | `-cplsplit N` | host read completions: 0 split at every RCB multiple (default), 1 random RCB multiples, 2 whole request (up to MPS) |
 | `-rcb N`, `-mps N`, `-mrrs N` | RCB (default 64), max payload and max read request (512 B) |
 | `-seed N` | random seed (backpressure, split choice) |
+| `-txcrdt H D` | TX credits the R-Tile grants per type: H headers, D data (16 B); default infinite. Every TLP is checked against them (`TX CREDIT VIOLATIONS`) |
+| `-txcrdt_delay N` | cycles until a TLP's credits are returned (default 200) |
+| `-txbp PCT` | `tx_st_ready` low in PCT % of cycles |
 
 ### Protocol
 

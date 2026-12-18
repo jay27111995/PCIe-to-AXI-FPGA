@@ -1,5 +1,48 @@
 # Changelog
 
+## v5.0 - unreleased (512 B TLPs, TX credit checks)
+
+**Hardware-verified on build 0x21.**
+
+### Changes
+See [Variable-Length TLPs, v5](docs/variable-tlp.md#v5-512-b-tlps-and-tx-credits).
+- DMA TLPs up to 512 B (the R-Tile and host MPS): `burst_len` 1-64,
+  default 64 (was 16). MRd/MWr buffers of 64 beats in the DMA engine and
+  bridge.
+- TX: a TLP is 1-4 beats of 1024 bits (multi-cycle on the R-Tile).
+  `tx_rl_adapter` is a store-and-forward beat FIFO (8 beats): a TLP starts
+  on the link only when all its beats are buffered. A host MWr buffer is
+  released only after its last beat.
+- TX credits (UG-20316 4.3.1.2): `rtile_crdt` tracks P / NP / CPL header
+  and data credits from the R-Tile (init with packed counts, infinite,
+  returns, re-init). The TX arbiter only picks a source whose type has the
+  credits. Up to v4 TX credits were not checked. TLPs before credit init
+  are allowed and counted.
+- DMA registers `0x40` (TX credits per type) and `0x48` (TLPs before
+  credit init); `dma_test credits`.
+- Co-sim: `rtile::TxCredits` (R-Tile side TX credit model), sim_server
+  `-txcrdt H D`, `-txcrdt_delay N`; TLP checker limit 512 B.
+- Tests: `run_rtile_model.sh` 44, `run_crdt.sh` 13 (TX credit tests
+  rewritten), `tb_rtile` 30 (28: 512 B TLPs and `burst_len`, 29: TX
+  backpressure inside multi-beat TLPs, 30: finite credits with re-init).
+- Timing closure (0x1E -0.576 ns, 0x1F -0.205, 0x20 -0.006, 0x21 0.000 ns):
+  registered credit checks (worst-case need, 2-cycle settle after each
+  use), a write stage for CplD data into the read buffer with a write-enable
+  mask precomputed from the write pointer, TX adapter flags in registers.
+  Lint found the lane select of that stage computed at 32 bits (out of
+  range for some entries in Quartus, Verilator happened to wrap it); fixed,
+  and test 26 now starts H2C transfers 11 / 27 / 43 B into a 64 B block.
+- Build 0x21: timing met (setup 0.000 ns, hold +12 ps). Hardware: n-1 with
+  32 B and 128 B TLPs on both IOMMU backends, 528/528 byte-exact transfers,
+  512 B TLPs on the link, MSI-X and write-back, no AER errors. The root port
+  grants finite P and NP credits. 512 B vs 128 B TLPs: H2C 4 KB 2.5x, C2H
+  4 KB 1.13x (see Performance).
+
+- **Commit:** -
+- **SOF:** `pcie-bridge-revid-0x21-git-v1.0-76-g75692d7-dirty-md5-901c94832f121755ff58c94ed1c7186e.sof`
+  (built from the working tree on top of `75692d7`)
+- **Tag:** -
+
 ## v4.0 - unreleased (variable-length TLPs up to 128 B, byte-exact DMA)
 
 **Hardware-verified on build 0x1D.**

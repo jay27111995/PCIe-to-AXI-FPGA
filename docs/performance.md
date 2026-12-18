@@ -10,8 +10,8 @@ Performance measurements, analysis, and optimization roadmap for the PCIe-AXI br
 | Link Speed | 64 GT/s (~63 GB/s theoretical) |
 | Clock Frequency | 500 MHz (2 ns/cycle) |
 | AXI Data Width | 64-bit |
-| Max Payload Size | 128 bytes (32 DW), DMA `burst_len` 16 (v4; 32 B up to v3) |
-| Max Read Request Size | 128 bytes (32 DW) (v4; 32 B up to v3) |
+| Max Payload Size | 512 bytes (128 DW), DMA `burst_len` 64 (v5; 128 B in v4, 32 B up to v3) |
+| Max Read Request Size | 512 bytes (128 DW) (v5; 128 B in v4, 32 B up to v3) |
 | Outstanding Transactions | 1 |
 
 ## Test Platform
@@ -425,6 +425,63 @@ No measurable difference: the differences are well inside the spread.
 With align64 the first TLP is 56 B and the transfer takes 33 TLPs instead
 of 32. It stays off by default.
 
+### Design v5 (Build 0x21): 512 B TLPs, TX credit checks
+
+DMA TLPs up to 512 B (the R-Tile and host MPS), multi-beat TX, TX credits
+checked ([design notes](variable-tlp.md#v5-512-b-tlps-and-tx-credits)).
+Timing: setup 0.000 ns (met, no margin), hold +0.012 ns. Measured
+2026-12-18, `numactl --physcpubind=24 --membind=1`, iommufd backend,
+every transfer data-checked.
+
+#### Hardware checks
+
+| Check | Result |
+|-------|--------|
+| n-1: `dump_debug test`, `dma_test regs`, polled h2c/c2h 8 B - 4 KB on iommufd and container, with 32 B (`burst_len` 4, v3) and 128 B (16, v4) TLPs | 80/80 PASS |
+| n-1: MSI-X and write-back 64 B / 4 KB, 100 transfers each, 32 B and 128 B TLPs | PASS |
+| Byte-exact: sizes 1 - 4000 B (11 sizes) x offsets 0, 1, 5, 7, 8, 60 x h2c/c2h x align64 off/on, with 128 B and 512 B TLPs | 528/528 PASS |
+| 512 B TLPs: MSI-X and write-back 64 B / 512 B / 4 KB | PASS |
+| TX credits granted by the root port (`dma_test credits`) | P: >= 63 headers (field saturates), 959 data credits (~15 KB); NP: >= 63 headers; CPL: infinite. No TLP sent before credit init |
+| TLPs on the link (`dma_test irq_trace 512`) | C2H: one 512 B MWr. H2C: one 512 B MRd, completed by the root complex as 2 CplDs (last one 864 ns after the start; v4: 2624 ns for the same 512 B as 4 reads) |
+| AER on endpoint and root port after all runs | none |
+
+The root port grants finite P and NP credits, so the v5 credit check is
+active on this host (CPL is infinite, as for most root complexes).
+
+#### 32 B vs. 128 B vs. 512 B TLPs, same bitstream
+
+`dma_test compare <size> 1000` with `burst_len` 4 / 16 / 64 alternating, 3
+rounds; average of the round averages, us. Throughput = size / time with
+write-back completion. Spread of the three round averages for 512 B in
+brackets.
+
+| Size | Dir | wb 32 B | wb 128 B | wb 512 B | 512 vs 128 B | MB/s 32 / 128 / 512 B |
+|------|-----|---------|----------|----------|--------------|------------------------|
+| 64 B | H2C | 2.35 | 1.75 | 1.62 (1.51-1.84) | 1.08x | 27 / 37 / 39 |
+| 256 B | H2C | 6.25 | 2.45 | 1.83 (1.63-1.93) | 1.34x | 41 / 104 / 140 |
+| 1 KB | H2C | 21.84 | 6.89 | 3.12 (2.84-3.27) | 2.21x | 47 / 149 / 329 |
+| 4 KB | H2C | 84.74 | 24.78 | 9.78 (9.14-10.14) | **2.53x** | 48 / 165 / **419** |
+| 64 B | C2H | 1.02 | 1.07 | 0.98 (0.91-1.11) | 1.09x | 63 / 60 / 65 |
+| 256 B | C2H | 1.19 | 1.05 | 1.09 (0.96-1.15) | 0.97x | 215 / 243 / 236 |
+| 1 KB | C2H | 2.12 | 1.59 | 1.54 (1.39-1.62) | 1.03x | 482 / 645 / 663 |
+| 4 KB | C2H | 5.98 | 3.70 | 3.27 (3.12-3.35) | **1.13x** | 685 / 1107 / **1254** |
+
+MSI-X completion, 4 KB, 32 / 128 / 512 B TLPs: H2C 88.39 / 28.38 / 13.36 us,
+C2H 9.62 / 7.42 / 6.26 us.
+
+- **H2C 4 KB: 8.7x faster than 32 B TLPs, 2.5x faster than 128 B.** With
+  one read outstanding the time follows the number of reads: 128 reads of
+  32 B (0.66 us each), 32 of 128 B (0.77 us), 8 of 512 B (1.22 us). A 512 B
+  read costs more than a 128 B one (the data takes longer on the link and
+  arrives in several CplDs), but only 1.6x for 4x the data.
+- **C2H gains little** (4 KB 1.13x): writes are posted, and the time is
+  mostly the fixed start and completion cost (~0.8 us) plus moving 4 KB
+  through the 64-bit local AXI path (512 beats at 500 MHz = 1.0 us).
+- Small transfers fit one TLP in every case and do not change.
+- Absolute times differ from the v4 day by up to 10 % for the same 32 B
+  traffic (H2C 4 KB 84.7 vs 76.9 us), so compare within a table, not across
+  days.
+
 ### v1 vs v2 Comparison
 
 | Metric | v1 (0x0D) | v2 (0x19) | Note |
@@ -441,7 +498,9 @@ of 32. It stays off by default.
 
 Single-transfer DMA throughput for 32 B and 128 B TLPs is in
 [Design v4](#design-v4-build-0x1d-variable-length-tlps-up-to-128-b):
-H2C 4 KB 0.053 -> 0.182 GB/s, C2H 4 KB 0.73 -> 1.17 GB/s.
+H2C 4 KB 0.053 -> 0.182 GB/s, C2H 4 KB 0.73 -> 1.17 GB/s. 512 B TLPs in
+[Design v5](#design-v5-build-0x21-512-b-tlps-tx-credit-checks): H2C 4 KB
+419 MB/s, C2H 4 KB 1254 MB/s.
 
 Still to do: multiple outstanding reads, TLPs over 128 B, back-to-back
 transfers (sustained rate) and bidirectional traffic.
@@ -473,13 +532,13 @@ Efficiency: 32 / (32 + 20) = 61.5%
 **Bottlenecks (v4):**
 1. Single outstanding transaction (waiting for each completion): H2C 4 KB
    is 32 round trips of ~0.7 us
-2. Payload size: 128 B vs. the 512 B MPS / MRRS the root complex allows
+2. Payload size: 512 B since v5, the R-Tile and host maximum
 3. 64-bit AXI vs 512-bit AVST native interface (4 GB/s at 500 MHz)
 
 ## Optimization Roadmap
 
 ### Phase 1: Larger Payloads (Easy)
-Increase Max Payload Size from 32B to 128B or 256B. **128 B done in v4**
+Increase Max Payload Size from 32B to 128B or 256B. **128 B done in v4, 512 B in v5** (H2C 4 KB 2.5x over 128 B)
 (H2C 4 KB 3.4x, C2H 4 KB 1.6x faster; the link-efficiency column below
 matters less than the round-trip count while one read is outstanding).
 
@@ -521,6 +580,10 @@ Descriptor-based transfers for zero-copy I/O.
 | 0x1B | fec3be3 | +0.017 ns | + MSI-X offsets fixed. **Design v3**, hardware-verified (see above) |
 | 0x1C | working tree | +0.128 ns | + completion write-back (hold +0.004 ns) |
 | 0x1D | 0df0dbe+ | +0.012 ns | + 128 B variable-length TLPs, byte-exact DMA (hold +0.007 ns). **Design v4**, hardware-verified (see above) |
+| 0x1E | 75692d7+ | -0.576 ns | + 512 B TLPs, TX credit checks. Fails: combinational credit compare into the TX arbiter and `rx_st_ready` (6165 endpoints) |
+| 0x1F | 75692d7+ | -0.205 ns | Credit checks registered. Fails: CplD write into the 64-entry read buffer, TX adapter flags read from RAM (4968 endpoints) |
+| 0x20 | 75692d7+ | -0.006 ns | CplD write stage, adapter flags in registers. Fails: read buffer write-enable decode (3 endpoints) |
+| 0x21 | 75692d7+ | 0.000 ns | Write-enable mask precomputed from the write pointer (hold +0.012 ns). **Design v5**, hardware-verified (see above). No margin |
 
 ## Test Commands
 

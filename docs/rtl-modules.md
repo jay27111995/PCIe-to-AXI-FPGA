@@ -13,7 +13,7 @@ rtl/
 ├── msix_table.sv       # MSI-X table and PBA
 ├── rx_seg_fifo.sv      # R-Tile RX: 4 segments in, one segment beat out
 ├── tx_rl_adapter.sv    # R-Tile TX: readyLatency, one TLP across st0..st3
-├── rtile_crdt.sv       # R-Tile credit manager
+├── rtile_crdt.sv       # R-Tile credit manager (RX grant, TX credit check)
 └── rtile_pkg.sv        # Types and constants
 ```
 
@@ -52,14 +52,19 @@ Converts PCIe TLPs to/from AXI transactions.
 - Auto Completer ID capture from first enumeration TLP
 - Multi-beat AXI burst support
 - MSI-X message: 1-DW MWr, Last BE = 0, 3DW header below 4 GB
-- DMA host requests of up to 16 beats (128 B): MRd, and MWr whose First/Last
+- DMA host requests of up to 64 beats (512 B): MRd, and MWr whose First/Last
   DW byte enables come from the first/last beat AXI strobes (byte-exact
   lengths). 3DW header below 4 GB, 4DW above.
 - CplD for DMA reads arrive as several segment beats (header beat plus
   data-only continuation beats from `rx_seg_fifo`) and in any RCB-legal
   split; the bridge counts QWs per CplD and per request.
-- TX: one TLP of up to 128 B per cycle (`tx_st_data` is 1024 bits, the four
-  R-Tile segments), always starting on st0.
+- TX: one 1024-bit beat (the four R-Tile segments) per handshake. A TLP of
+  up to 512 B is 1-4 beats: the first with header, `hvalid` and SOP, the
+  last with EOP. A host MWr buffer is released (AXI B) only after its last
+  beat.
+- TX credits: a source (MRd, MWr, MSI-X, BAR CplD) is only picked when
+  `rtile_crdt` reports a header credit and ceil(len / 16 B) data credits of
+  its type; the TLP takes them when it is handed to `tx_rl_adapter`.
 
 Variable-length TLP rules and decisions: [Variable-Length TLPs](variable-tlp.md).
 
@@ -74,9 +79,12 @@ the first with `hvalid`/`sop`, data-only continuation beats with
 ## tx_rl_adapter.sv - TX readyLatency Adapter
 
 Turns the core's valid/ready handshake into R-Tile TX beats that obey
-readyLatency 3. Takes one TLP of up to 128 B (header plus 1024 data bits) and
-drives header, SOP and `hvalid` on st0 and `dvalid`/EOP on the segments the
-TLP length needs.
+readyLatency 3. Store-and-forward FIFO of 8 beats (two 512 B TLPs): one
+1024-bit beat per handshake in; a TLP is only started on the link once all
+its beats are buffered, then one beat per cycle whenever readyLatency
+allows (so valid only drops inside a TLP when `tx_st_ready` was low). Header,
+SOP and `hvalid` on st0 of the first beat; `dvalid` per segment and EOP on
+the segment that holds the last DW, from the header's Length.
 
 ## msix_table.sv - MSI-X Table and PBA
 
@@ -115,9 +123,11 @@ Bidirectional DMA between local RAM and host memory.
 | 0x10   | host_addr  | Host memory physical address (64-bit)             |
 | 0x18   | local_addr | Local RAM address (32-bit)                        |
 | 0x20   | length     | Transfer size in bytes (1-4096, byte-exact)       |
-| 0x28   | burst_len  | Max beats (8 B) per chunk, 1-16, default 16 = 128 B |
+| 0x28   | burst_len  | Max beats (8 B) per chunk, 1-64, default 64 = 512 B |
 | 0x30   | wb_addr    | Host address of the completion record (64-bit)    |
 | 0x38   | wb_seq     | Completed transfers (read-only, wraps)            |
+| 0x40   | tx_crdt    | TX credits (read-only), per type t (P=0, NP=1, CPL=2) at bits [t*20 +: 20]: {init done hdr, init done data, infinite hdr, infinite data, header credits (6 bits, saturated), data credits (10 bits, saturated)} |
+| 0x48   | tx_early   | [15:0] TLPs sent before TX credit init finished (read-only) |
 
 **Completion:** after the data, in this order:
 1. `wb_en`: an 8-byte record `{seq[31:0], 29'b0, error, dir, 1}` is written to
@@ -202,7 +212,16 @@ QW3: {48'b0, last, channel, phase[1:0], strb_resp[7:0]}
 
 ## rtile_crdt.sv - Credit Manager
 
-Manages PCIe credit flow for R-Tile (posted, non-posted, completion).
+R-Tile credit interfaces (UG-20316 4.3.1.2), per type P / NP / CPL:
+- **RX** (design -> IP): init/ack handshake, advertises 0 = infinite; flow
+  control by `rx_st_ready` (Intel example design).
+- **TX** (IP -> design): acks init; counts the header and data credits
+  granted during init (packed counts) and returned later; one update of 0
+  during init = infinite. Outputs per type `tx_h_ok`, `tx_d_inf`,
+  `tx_d_avail` for the TX arbiter; `tx_use` / `tx_use_type` / `tx_use_d`
+  take credits. Before a type's init has finished its TLPs are allowed and
+  counted (`tx_status`, DMA register 0x48). Init high again after it
+  finished restarts that type (re-init).
 
 ## rtile_pkg.sv - Package
 
