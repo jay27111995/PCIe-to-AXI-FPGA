@@ -13,7 +13,10 @@
 //   * TX Avalon-ST readyLatency = 3   (from .sopcinfo, p0_tx_st*)
 //       a TX beat at cycle k is only legal if tx_st_ready was high at k-3;
 //       violations are counted and reported.
-//   * Up to 4 RX TLPs per cycle (one per segment) when several are queued.
+//   * R-Tile segment rules (UG-20316 4.3.1, docs/variable-tlp.md): RX TLPs
+//     start on any of the four 256-bit segments (up to 3 per cycle) and
+//     continue into the next cycle; TX TLPs may only start on st0/st2 and are
+//     checked (EOP segment, valid held SOP..EOP while the IP is ready).
 //   * RX credits per the R-Tile init/ack protocol (Intel example app):
 //     packed per-type counts, 0 initial credits = infinite; exhaustion of a
 //     credit type blocks delivery and is reported.
@@ -34,6 +37,7 @@
 // Usage: ./sim_server [-v] [-s socket] [options]   (see -h)
 //=============================================================================
 #include "Vaxi_bridge_hw.h"
+#include "rtile_model.h"
 #include "sim_protocol.h"
 #include <verilated.h>
 
@@ -55,13 +59,17 @@
 struct Params {
   int rx_rl = 27;         // RX readyLatency (R-Tile -> app)
   int tx_rl = 3;          // TX readyLatency (app -> R-Tile)
-  int rx_segs = 4;        // max TLPs delivered per cycle
+  int rx_segs = 3;        // max TLP starts per RX cycle (UG: three SOPs)
   int h2d = 200;          // host MMIO request -> device
   int d2h = 200;          // device completion -> host CPU
   int wr_gap = 200;       // host CPU time per posted MMIO write
   int cpl_lat = 1750;     // device MRd -> host CplD (3-4 us)
   int cto = 25000;        // completion timeout for BAR reads (50 us)
   int rcb = 64;           // root complex read completion boundary (bytes)
+  int mps = 512;          // max payload size (bytes)
+  int mrrs = 512;         // max read request size (bytes)
+  int cpl_split = 0;      // host CplD splitting: 0 = at every RCB multiple,
+                          // 1 = random RCB multiples, 2 = whole request
   bool crdt_count = true; // enforce RX credits granted by the DUT
   int tx_bp_pct = 0;      // % of cycles tx_st_ready is low (stress)
   unsigned seed = 1;
@@ -82,8 +90,7 @@ enum TlpClass { TC_P = 0, TC_NP = 1, TC_CPL = 2 };
 
 struct Tlp {
   uint32_t hdr[4] = {0, 0, 0, 0}; // Verilator word order: hdr[3] = DW0
-  uint32_t data[8] = {0};
-  bool dvalid = false;
+  std::vector<uint32_t> payload;  // DWs (empty = TLP without data)
   uint8_t bar = 0;
   TlpClass cls = TC_P;
   int data_bytes = 0;
@@ -97,11 +104,16 @@ struct Timed {
 
 static std::deque<Timed> rx_pending; // in flight host -> R-Tile (time ordered)
 static std::deque<Tlp> rx_q;         // at R-Tile, waiting for ready/credits
+// Segment model (docs/variable-tlp.md): RX TLPs may start on any segment,
+// TX TLPs only on st0/st2
+static rtile::Packer rx_packer(rtile::RX_START_MASK, 3);
+static rtile::Reassembler tx_reasm(rtile::Reassembler::TX);
+static rtile::Limits limits;
 
 //=============================================================================
 // Host memory / BAR read tracking
 //=============================================================================
-static std::map<uint64_t, uint64_t> host_mem;
+static rtile::MemMap host_mem;
 
 struct BarRead {
   uint8_t tag;
@@ -130,7 +142,7 @@ static uint8_t next_tag = 0x80;
 //=============================================================================
 struct Stats {
   uint64_t rx_tlps = 0, rx_multi_seg_cycles = 0, rx_while_not_ready = 0;
-  uint64_t tx_tlps = 0, tx_violations = 0, tx_extra_seg = 0;
+  uint64_t tx_tlps = 0, tx_violations = 0, tx_multi_seg = 0, rx_multi_seg = 0;
   uint64_t cto = 0, crdt_stall_cycles = 0;
   uint64_t dma_mrd = 0, dma_mwr = 0, bar_rd = 0, bar_wr = 0;
   uint64_t tlp_rule = 0, cpl_err = 0, rcb = 0, irqs = 0;
@@ -143,9 +155,9 @@ static void print_stats(const char *when) {
   printf("[SIM]   RX TLPs: %lu  multi-TLP cycles: %lu  delivered while "
          "DUT not ready: %lu\n",
          st.rx_tlps, st.rx_multi_seg_cycles, st.rx_while_not_ready);
-  printf("[SIM]   TX TLPs: %lu  TX readyLatency violations: %lu  TX on "
-         "seg1-3: %lu\n",
-         st.tx_tlps, st.tx_violations, st.tx_extra_seg);
+  printf("[SIM]   TX TLPs: %lu (%lu over 32 B)  TX readyLatency "
+         "violations: %lu   RX TLPs over 32 B: %lu\n",
+         st.tx_tlps, st.tx_multi_seg, st.tx_violations, st.rx_multi_seg);
   printf("[SIM]   COMPLETION TIMEOUTS: %lu   credit-stall cycles: %lu\n",
          st.cto, st.crdt_stall_cycles);
   printf("[SIM]   MSI-X messages: %lu   TLP RULE VIOLATIONS: %lu   BAD "
@@ -266,14 +278,16 @@ static void rx_seg_clear(RxSeg &s) {
   *s.bar = 0;
 }
 
-static void rx_seg_drive(RxSeg &s, const Tlp &t) {
+static void rx_seg_drive(RxSeg &s, const rtile::SegBeat &b) {
   for (int i = 0; i < 4; i++)
-    s.hdr[i] = t.hdr[i];
+    s.hdr[i] = b.hdr[i];
   for (int i = 0; i < 8; i++)
-    s.data[i] = t.data[i];
-  *s.sop = *s.eop = *s.hvalid = 1;
-  *s.dvalid = t.dvalid;
-  *s.bar = t.bar;
+    s.data[i] = b.data[i];
+  *s.sop = b.sop;
+  *s.eop = b.eop;
+  *s.hvalid = b.hvalid;
+  *s.dvalid = b.dvalid;
+  *s.bar = b.bar;
 }
 
 //=============================================================================
@@ -282,35 +296,45 @@ static void rx_seg_drive(RxSeg &s, const Tlp &t) {
 static const int HIST = 64;
 static bool rx_ready_hist[HIST], tx_ready_hist[HIST];
 
+static uint32_t lcg();
+
 //=============================================================================
-// TX side: decode TLPs the DUT sends to the host
+// TX segments of axi_bridge_hw (DUT -> R-Tile)
+//=============================================================================
+#define TX_SEG(n)                                                              \
+  {&dut->tx_st##n##_header_o[0], &dut->tx_st##n##_payload_o[0],                \
+   &dut->tx_st##n##_sop_o,       &dut->tx_st##n##_eop_o,                       \
+   &dut->tx_st##n##_hvalid_o,    &dut->tx_st##n##_dvalid_o}
+struct TxSeg {
+  const uint32_t *hdr;
+  const uint32_t *data;
+  const uint8_t *sop, *eop, *hvalid, *dvalid;
+};
+static TxSeg tx_seg[4];
+
+//=============================================================================
+// Host-side completions for DMA reads (Completer = root complex)
+//
+// PCIe 6.0 2.3.1.1: a request that does not cross an RCB boundary gets one
+// CplD; one that does may be split, every CplD but the last ending on an RCB
+// multiple, none larger than MPS, in increasing address order.
 //=============================================================================
 static void schedule_cpl(uint64_t due, uint8_t tag, uint64_t addr,
                          int bytes_total) {
-  // Split at RCB boundaries like a real root complex
   int remaining = bytes_total;
   uint64_t a = addr;
-  while (remaining > 0) {
-    int to_rcb = P.rcb - (int)(a % P.rcb);
-    int n = remaining < to_rcb ? remaining : to_rcb;
-    if (n > 32) {
-      printf("[SIM] MODEL ERROR: CplD > 32 B does not fit one segment\n");
-      n = 32;
-    }
+  for (int n : rtile::split_completions(addr, bytes_total, P.rcb, P.mps,
+                                        P.cpl_split, [] { return lcg(); })) {
     Timed e;
     e.due = due;
     Tlp &t = e.tlp;
-    int dws = n / 4;
+    int dws = (n + 3) / 4;
     t.hdr[3] = (0b010u << 29) | (0b01010u << 24) | dws;
     t.hdr[2] = (0x0100u << 16) | (uint32_t)remaining; // completer, byte count
     t.hdr[1] = (0x0100u << 16) | ((uint32_t)tag << 8) | (uint32_t)(a & 0x7F);
     t.hdr[0] = 0;
-    for (int q = 0; q < n / 8; q++) {
-      uint64_t v = host_mem.count(a + q * 8) ? host_mem[a + q * 8] : 0;
-      t.data[q * 2] = (uint32_t)v;
-      t.data[q * 2 + 1] = (uint32_t)(v >> 32);
-    }
-    t.dvalid = true;
+    for (int i = 0; i < dws; i++)
+      t.payload.push_back(rtile::mem_read_dw(host_mem, (a & ~3ULL) + 4 * i));
     t.cls = TC_CPL;
     t.data_bytes = n;
     t.what = "CplD(DMA)";
@@ -320,94 +344,45 @@ static void schedule_cpl(uint64_t due, uint8_t tag, uint64_t addr,
   }
 }
 
-static void tx_sample() {
-  // Extra TX segments must stay idle (DUT only uses segment 0)
-  if (dut->tx_st1_hvalid_o || dut->tx_st2_hvalid_o || dut->tx_st3_hvalid_o)
-    st.tx_extra_seg++;
-
-  if (!(dut->tx_st0_hvalid_o && dut->tx_st0_sop_o))
-    return;
-
-  // readyLatency check: beat at cycle k needs ready at k - tx_rl
-  bool allowed = (cycle >= (uint64_t)P.tx_rl)
-                     ? tx_ready_hist[(cycle - P.tx_rl) % HIST]
-                     : false;
-  if (!allowed) {
-    st.tx_violations++;
-    if (verbose)
-      printf("[SIM] TX readyLatency VIOLATION at cycle %lu (beat dropped)\n",
-             cycle);
-    return; // R-Tile would not accept this beat
-  }
+//=============================================================================
+// TX side: TLPs the DUT sends to the host, reassembled from the segments
+//=============================================================================
+static void process_tx_tlp(const rtile::Tlp &t) {
   st.tx_tlps++;
+  if (t.payload.size() > 8)
+    st.tx_multi_seg++;
+  const uint32_t *h = t.hdr;
+  const uint32_t *d = t.payload.data();
+  int fmt = t.fmt(), type = t.type(), len_dw = t.len_dw();
+  uint64_t addr = t.addr();
+  char msg[200];
 
-  const uint32_t *h = &dut->tx_st0_header_o[0];
-  const uint32_t *d = &dut->tx_st0_payload_o[0];
-  uint32_t dw0 = h[3];
-  uint8_t fmt = (dw0 >> 29) & 0x7;
-  uint8_t type = (dw0 >> 24) & 0x1F;
-  int len_dw = dw0 & 0x3FF;
+  // Memory request rules (PCIe 6.0 2.2.2 / 2.2.5.1 / 2.2.7)
+  for (const std::string &m : rtile::check_request(t, limits))
+    violation(st.tlp_rule, ("TLP RULE: " + m).c_str());
 
-  uint8_t fbe = h[2] & 0xF, lbe = (h[2] >> 4) & 0xF;
-  bool hdr4 = fmt & 1;
-  uint64_t addr =
-      hdr4 ? (((uint64_t)h[1] << 32) | (h[0] & ~3u)) : (uint64_t)(h[1] & ~3u);
-  char msg[160];
-
-  // Memory request rules (PCIe Base Spec 2.2.4.1 / 2.2.5)
-  if (type == 0) { // MRd / MWr
-    if (hdr4 && (addr >> 32) == 0) {
-      snprintf(msg, sizeof(msg),
-               "TLP RULE: 4DW header for 32-bit address 0x%lx "
-               "(must use 3DW)",
-               addr);
-      violation(st.tlp_rule, msg);
-    }
-    if (len_dw == 1 && lbe != 0) {
-      snprintf(msg, sizeof(msg),
-               "TLP RULE: Length=1 with Last BE=0x%x (must be 0) "
-               "addr=0x%lx",
-               lbe, addr);
-      violation(st.tlp_rule, msg);
-    }
-    if (len_dw > 1 && (fbe == 0 || lbe == 0)) {
-      snprintf(msg, sizeof(msg),
-               "TLP RULE: Length=%d with First BE=0x%x Last BE=0x%x "
-               "addr=0x%lx",
-               len_dw, fbe, lbe, addr);
-      violation(st.tlp_rule, msg);
-    }
-  }
-
-  if ((fmt == 0b001 || fmt == 0b000) && type == 0) { // MRd from DMA
+  if (t.is_mem() && !t.has_data()) { // MRd from DMA
     uint8_t tag = (h[2] >> 8) & 0xFF;
     st.dma_mrd++;
     schedule_cpl(cycle + P.cpl_lat, tag, addr, len_dw * 4);
     if (verbose)
       printf("[SIM] %lu TX MRd addr=0x%lx tag=0x%02x len=%d\n", cycle, addr,
              tag, len_dw);
-  } else if ((fmt == 0b011 || fmt == 0b010) && type == 0) { // MWr
+  } else if (t.is_mem()) { // MWr
     if (is_msi_addr(addr)) {
       st.irqs++;
       irq_q.push_back({cycle, addr, d[0]});
-      if (len_dw != 1 || fbe != 0xF) {
+      if (len_dw != 1 || t.fbe() != 0xF) {
         snprintf(msg, sizeof(msg),
                  "TLP RULE: MSI message must be 1 DW with First BE=F "
                  "(len=%d fbe=0x%x)",
-                 len_dw, fbe);
+                 len_dw, t.fbe());
         violation(st.tlp_rule, msg);
       }
       if (verbose)
         printf("[SIM] %lu TX MSI-X addr=0x%lx data=0x%x\n", cycle, addr, d[0]);
     } else {
-      if (len_dw == 1) { // single DW lands in its lane of the QW
-        uint64_t q = addr & ~7ULL, v = host_mem[q];
-        v = (addr & 4) ? ((v & 0xFFFFFFFFULL) | ((uint64_t)d[0] << 32))
-                       : ((v & ~0xFFFFFFFFULL) | d[0]);
-        host_mem[q] = v;
-      }
-      for (int q = 0; len_dw > 1 && q < (len_dw + 1) / 2 && q < 4; q++)
-        host_mem[addr + q * 8] = ((uint64_t)d[q * 2 + 1] << 32) | d[q * 2];
+      rtile::mem_apply_write(host_mem, t);
       st.dma_mwr++;
       if (verbose)
         printf("[SIM] %lu TX MWr addr=0x%lx len=%d\n", cycle, addr, len_dw);
@@ -435,13 +410,16 @@ static void tx_sample() {
                remaining / 4);
       violation(st.cpl_err, msg);
     }
-    // All but the last CplD must end on a naturally aligned RCB boundary
+    // RCB (PCIe 6.0 2.3.1.1): a request inside one RCB block gets one CplD;
+    // otherwise every CplD but the last must end on an RCB multiple
     uint32_t end_addr = br.addr + br.bytes_done + len_dw * 4;
-    if (len_dw * 4 < remaining && end_addr % P.rcb != 0) {
+    bool crosses = (br.addr % P.rcb) + br.bytes_total > (uint32_t)P.rcb;
+    if (len_dw * 4 < remaining &&
+        ((!crosses && br.bytes_done == 0) || end_addr % P.rcb != 0)) {
       snprintf(msg, sizeof(msg),
-               "RCB: partial CplD tag 0x%02x ends at 0x%x, not on a %d-byte "
-               "boundary",
-               tag, end_addr, P.rcb);
+               "RCB: partial CplD tag 0x%02x ends at 0x%x (request 0x%x+%d, "
+               "RCB %d)",
+               tag, end_addr, br.addr, br.bytes_total, P.rcb);
       violation(st.rcb, msg);
     }
     for (int i = 0; i < len_dw && br.bytes_done / 4 + i < 8; i++)
@@ -454,6 +432,46 @@ static void tx_sample() {
   } else if (verbose) {
     printf("[SIM] %lu TX unknown TLP fmt=%d type=0x%x\n", cycle, fmt, type);
   }
+}
+
+static void tx_sample() {
+  // Build this cycle's segment beats from the DUT outputs
+  rtile::Cycle c;
+  bool any = false;
+  for (int s = 0; s < rtile::NSEG; s++) {
+    const TxSeg &x = tx_seg[s];
+    rtile::SegBeat &b = c[s];
+    b.hvalid = *x.hvalid;
+    b.dvalid = *x.dvalid;
+    b.sop = *x.sop;
+    b.eop = *x.eop;
+    for (int i = 0; i < 4; i++)
+      b.hdr[i] = x.hdr[i];
+    for (int i = 0; i < 8; i++)
+      b.data[i] = x.data[i];
+    any |= b.valid();
+  }
+
+  // readyLatency: a beat at cycle k needs ready at k - tx_rl. While ready was
+  // low a gap inside a TLP is legal.
+  bool allowed = (cycle >= (uint64_t)P.tx_rl)
+                     ? tx_ready_hist[(cycle - P.tx_rl) % HIST]
+                     : false;
+  if (any && !allowed) {
+    st.tx_violations++;
+    if (verbose)
+      printf("[SIM] TX readyLatency VIOLATION at cycle %lu (beat dropped)\n",
+             cycle);
+    return; // R-Tile would not accept this beat
+  }
+  tx_reasm.feed(c, allowed);
+
+  for (const std::string &m : tx_reasm.violations)
+    violation(st.tlp_rule, ("TX SEGMENT RULE: " + m).c_str());
+  tx_reasm.violations.clear();
+  for (const rtile::Tlp &t : tx_reasm.done)
+    process_tx_tlp(t);
+  tx_reasm.done.clear();
 }
 
 //=============================================================================
@@ -489,15 +507,16 @@ static void tick() {
     rx_pending.pop_front();
   }
 
-  // R-Tile -> DUT delivery, gated by readyLatency and credits
+  // R-Tile -> DUT delivery, gated by readyLatency and credits. TLPs are
+  // packed into the four segments (a TLP may start on any segment and
+  // continue into the next cycle).
   for (int s = 0; s < 4; s++)
     rx_seg_clear(rx_seg[s]);
   bool allowed = (cycle >= (uint64_t)P.rx_rl)
                      ? rx_ready_hist[(cycle - P.rx_rl) % HIST]
                      : false;
   if (allowed) {
-    int n = 0;
-    while (n < P.rx_segs && !rx_q.empty()) {
+    while (!rx_q.empty() && rx_packer.queued() < 8) {
       if (!have_credits(rx_q.front())) {
         int c = rx_q.front().cls;
         if (!crdt_warned[c]) {
@@ -513,12 +532,23 @@ static void tick() {
         break;
       }
       use_credits(rx_q.front());
-      rx_seg_drive(rx_seg[n], rx_q.front());
+      rtile::Tlp t;
+      for (int i = 0; i < 4; i++)
+        t.hdr[i] = rx_q.front().hdr[i];
+      t.payload = rx_q.front().payload;
+      t.bar = rx_q.front().bar;
       if (verbose)
-        printf("[SIM] %lu RX seg%d %s\n", cycle, n, rx_q.front().what);
+        printf("[SIM] %lu RX %s (%zu DW payload)\n", cycle, rx_q.front().what,
+               t.payload.size());
+      if (t.payload.size() > 8)
+        st.rx_multi_seg++;
+      rx_packer.push(t);
       rx_q.pop_front();
-      n++;
     }
+    rtile::Cycle cyc;
+    int n = rx_packer.pack(cyc);
+    for (int s = 0; s < rtile::NSEG; s++)
+      rx_seg_drive(rx_seg[s], cyc[s]);
     st.rx_tlps += n;
     if (n > 1)
       st.rx_multi_seg_cycles++;
@@ -551,6 +581,8 @@ static void reset() {
   }
   rx_pending.clear();
   rx_q.clear();
+  rx_packer = rtile::Packer(rtile::RX_START_MASK, P.rx_segs);
+  tx_reasm = rtile::Reassembler(rtile::Reassembler::TX);
   bar_reads.clear();
   host_mem.clear();
   irq_q.clear();
@@ -599,10 +631,9 @@ static Tlp make_bar_mwr(uint32_t addr, uint64_t data, int len_dw) {
   t.hdr[2] = (0x0100u << 16) | (len_dw == 1 ? 0x0Fu : 0xFFu);
   t.hdr[1] = 0;
   t.hdr[0] = addr & ~3u;
-  t.data[0] = (uint32_t)data;
+  t.payload.push_back((uint32_t)data);
   if (len_dw == 2)
-    t.data[1] = (uint32_t)(data >> 32);
-  t.dvalid = true;
+    t.payload.push_back((uint32_t)(data >> 32));
   t.cls = TC_P;
   t.data_bytes = len_dw * 4;
   t.what = len_dw == 1 ? "MWr32(BAR)" : "MWr(BAR)";
@@ -770,7 +801,14 @@ static void usage(const char *p) {
          d.rx_rl);
   printf("  -tx_rl N    TX readyLatency          (default %d, R-Tile)\n",
          d.tx_rl);
-  printf("  -segs N     max RX TLPs per cycle    (default %d)\n", d.rx_segs);
+  printf("  -segs N     max RX TLP starts/cycle  (default %d, R-Tile max 3)\n",
+         d.rx_segs);
+  printf("  -cplsplit N host CplD splitting: 0 every RCB multiple (default),\n"
+         "              1 random RCB multiples, 2 whole request (<= MPS)\n");
+  printf("  -rcb N      read completion boundary (default %d bytes)\n", d.rcb);
+  printf("  -mps N      max payload size         (default %d bytes)\n", d.mps);
+  printf("  -mrrs N     max read request size    (default %d bytes)\n", d.mrrs);
+  printf("  -seed N     random seed              (default %u)\n", d.seed);
   printf("  -cpl N      DMA read completion lat. (default %d cycles)\n",
          d.cpl_lat);
   printf("  -h2d N      host->device MMIO lat.   (default %d cycles)\n", d.h2d);
@@ -801,7 +839,19 @@ int main(int argc, char **argv) {
       num(P.tx_rl);
     else if (!strcmp(argv[i], "-segs"))
       num(P.rx_segs);
-    else if (!strcmp(argv[i], "-cpl"))
+    else if (!strcmp(argv[i], "-cplsplit"))
+      num(P.cpl_split);
+    else if (!strcmp(argv[i], "-rcb"))
+      num(P.rcb);
+    else if (!strcmp(argv[i], "-mps"))
+      num(P.mps);
+    else if (!strcmp(argv[i], "-mrrs"))
+      num(P.mrrs);
+    else if (!strcmp(argv[i], "-seed")) {
+      int v = (int)P.seed;
+      num(v);
+      P.seed = (unsigned)v;
+    } else if (!strcmp(argv[i], "-cpl"))
       num(P.cpl_lat);
     else if (!strcmp(argv[i], "-h2d"))
       num(P.h2d);
@@ -839,12 +889,20 @@ int main(int argc, char **argv) {
   RxSeg segs[4] = {RX_SEG(0), RX_SEG(1), RX_SEG(2), RX_SEG(3)};
   for (int s = 0; s < 4; s++)
     rx_seg[s] = segs[s];
+  TxSeg txs[4] = {TX_SEG(0), TX_SEG(1), TX_SEG(2), TX_SEG(3)};
+  for (int s = 0; s < 4; s++)
+    tx_seg[s] = txs[s];
+  limits.mps = P.mps;
+  limits.mrrs = P.mrrs;
+  limits.rcb = P.rcb;
 
   printf("[SIM] PCIe-AXI co-sim (top = axi_bridge_hw, R-Tile model)\n");
   printf("[SIM] rx_rl=%d tx_rl=%d segs=%d cpl=%d h2d=%d d2h=%d wgap=%d "
          "cto=%d txbp=%d%% credits=%s\n",
          P.rx_rl, P.tx_rl, P.rx_segs, P.cpl_lat, P.h2d, P.d2h, P.wr_gap, P.cto,
          P.tx_bp_pct, P.crdt_count ? "enforced" : "off");
+  printf("[SIM] mps=%d mrrs=%d rcb=%d cplsplit=%d seed=%u\n", P.mps, P.mrrs,
+         P.rcb, P.cpl_split, P.seed);
 
   signal(SIGINT, signal_handler);
   signal(SIGTERM, signal_handler);
