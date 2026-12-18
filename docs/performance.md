@@ -10,8 +10,8 @@ Performance measurements, analysis, and optimization roadmap for the PCIe-AXI br
 | Link Speed | 64 GT/s (~63 GB/s theoretical) |
 | Clock Frequency | 500 MHz (2 ns/cycle) |
 | AXI Data Width | 64-bit |
-| Max Payload Size | 32 bytes (8 DW) |
-| Max Read Request Size | 32 bytes (8 DW) |
+| Max Payload Size | 128 bytes (32 DW), DMA `burst_len` 16 (v4; 32 B up to v3) |
+| Max Read Request Size | 128 bytes (32 DW) (v4; 32 B up to v3) |
 | Outstanding Transactions | 1 |
 
 ## Test Platform
@@ -26,7 +26,7 @@ otherwise.
 | Root port | Ice Lake PCIe root port (0000:b0:02.0), endpoint 0000:b1:00.0 |
 | OS / access | Linux, vfio-pci (IOMMU enabled) |
 | Link | `LnkCap 32GT/s x16`, `LnkSta 16GT/s (downgraded) x16`: trains at Gen4, not Gen5 |
-| Root complex limits | MaxPayload 512 B, MaxReadReq 512 B (the design only uses 32 B TLPs) |
+| Root complex limits | MaxPayload 512 B, MaxReadReq 512 B, RCB 64 B (the design uses up to 32 B TLPs to v3, 128 B from v4) |
 | NUMA | 2 sockets, 96 threads, FPGA on node 1 (CPUs 24-47, 72-95). Build 0x1C measurements are pinned to CPU 24; see [NUMA placement study](#numa-placement-study-build-0x1c) |
 
 **Reference:** Intel R-Tile Performance Design Example achieves ~59 GB/s read/write on Gen5 x16.
@@ -354,6 +354,77 @@ Open questions: the frequency governor was left at `schedutil`
 (whether the FPGA's writes land in the near socket's L3) was not measured
 directly.
 
+### Design v4 (Build 0x1D): variable-length TLPs up to 128 B
+
+DMA TLPs of 1 B to 128 B with byte-exact lengths (design notes in
+[Variable-Length TLPs](variable-tlp.md)). Timing: setup +0.012 ns, hold
++0.007 ns. Measured 2026-12-18, `numactl --physcpubind=24 --membind=1`,
+iommufd backend, every transfer data-checked.
+
+#### Hardware checks
+
+| Check | Result |
+|-------|--------|
+| n-1 with `DMA_TEST_BURST_LEN=4` (32 B TLPs as on 0x1C): `dump_debug test`, `dma_test regs`, polled h2c/c2h 8 B - 4 KB on iommufd and container, MSI-X and write-back 64 B / 4 KB (100 each) | PASS |
+| Byte-exact: sizes 1, 3, 4, 13, 70, 72, 129, 255, 1000, 4000 B x offsets 0, 1, 5, 7, 8, 60 x h2c/c2h, with default, `align64` and `burst_len` 4; bytes up to one QW past the range checked untouched | 360/360 PASS |
+| AER on endpoint and root port after all runs | none |
+| TLPs on the link (`dma_test irq_trace 512`) | C2H: 4 MWr of 128 B. H2C: 4 MRd of 128 B, completed by the root complex as 8 CplDs of 64 B (split at its 64 B RCB) |
+
+Not tested on hardware: misaligned start refusal (`dma_test` uses the same
+offset on both sides; covered in simulation) and BAR reads over 32 B (the
+64 B read hung the host on 0x0D; not retried).
+
+#### 32 B vs. 128 B TLPs, same bitstream
+
+`dma_test compare <size> 1000`, `burst_len` 4 (32 B TLPs, the v3 behaviour)
+and 16 (128 B, the v4 default) alternating, 3 rounds; average of the round
+averages, us (spread of the round averages in brackets). Throughput is size
+/ time with write-back completion.
+
+| Size | Dir | poll 32 B | poll 128 B | write-back 32 B | write-back 128 B | Speedup (wb) | GB/s (wb) 32 B -> 128 B |
+|------|-----|-----------|------------|-----------------|------------------|--------------|-------------------------|
+| 64 B | H2C | 2.20 | 1.52 | 2.06 | 1.42 | 1.45x | 0.031 -> 0.045 |
+| 256 B | H2C | 5.92 | 2.42 | 5.59 | 2.15 | 2.61x | 0.046 -> 0.119 |
+| 1 KB | H2C | 19.84 | 6.50 | 19.77 | 6.22 | 3.18x | 0.052 -> 0.165 |
+| 4 KB | H2C | 74.76 | 22.49 | 76.94 (76.84-77.05) | 22.55 (22.46-22.60) | 3.41x | 0.053 -> 0.182 |
+| 64 B | C2H | 0.85 | 0.82 | 0.87 | 0.84 | 1.03x | 0.074 -> 0.076 |
+| 256 B | C2H | 1.36 | 1.40 | 1.02 | 0.90 | 1.14x | 0.250 -> 0.286 |
+| 1 KB | C2H | 1.91 | 1.43 | 1.93 | 1.42 | 1.36x | 0.531 -> 0.723 |
+| 4 KB | C2H | 5.61 | 3.87 | 5.62 (5.59-5.67) | 3.51 (3.51-3.51) | 1.60x | 0.729 -> 1.167 |
+
+MSI-X completion (same runs): H2C 4 KB 80.45 -> 26.09 us, C2H 4 KB 9.11 ->
+7.04 us; MSI-X adds 2-5 us as on v3 and is not repeated here.
+
+- **H2C is round-trip bound.** With one read outstanding a 4 KB transfer is
+  32 reads of 128 B instead of 128 of 32 B: 22.5 us / 32 = 0.70 us per
+  128 B read vs. 76.9 / 128 = 0.60 us per 32 B read. A read costs about the
+  same whatever its size, so the gain follows the TLP count (3.4x of the 4x
+  possible). The sniffer puts one 128 B read round trip at about 0.66 us
+  (512 B: last CplD 2624 ns after the start, 4 reads).
+- **C2H** writes are posted, so the time is mostly the fixed start and
+  completion cost (~0.8 us) plus the data on the link: 4 KB 3.51 us is
+  1.17 GB/s. Small transfers gain nothing (one TLP either way).
+- **No longer comparable with 0x1C tables:** on this day the host was
+  faster (BAR read ~590 ns after the first sample vs. 755 ns on 0x1C; with
+  32 B TLPs H2C 4 KB took 76.9 us vs. 87.7 us on 0x1C) with the same 32 B
+  traffic. Hence the A/B on one bitstream; the governor is still
+  `schedutil`.
+
+#### align64
+
+Transfer starting 8 B past a 64 B boundary (`DMA_TEST_OFFSET=8`, 4088 B),
+polled `dma_test h2c/c2h`, 100 runs each with `align64` off and on
+alternating, one process per run, us (median, p10-p90):
+
+| | align64 off | align64 on |
+|---|---|---|
+| H2C | 25.42 (23.53-26.37) | 25.71 (23.99-26.56) |
+| C2H | 4.27 (3.93-4.87) | 4.17 (3.92-4.70) |
+
+No measurable difference: the differences are well inside the spread.
+With align64 the first TLP is 56 B and the transfer takes 33 TLPs instead
+of 32. It stays off by default.
+
 ### v1 vs v2 Comparison
 
 | Metric | v1 (0x0D) | v2 (0x19) | Note |
@@ -368,43 +439,49 @@ directly.
 
 ### Throughput
 
-**TODO:** Implement sustained throughput measurement with:
-- Varying payload sizes (32B, 64B, 128B, 256B)
-- Multiple outstanding transactions
-- Separate read/write/bidirectional tests
+Single-transfer DMA throughput for 32 B and 128 B TLPs is in
+[Design v4](#design-v4-build-0x1d-variable-length-tlps-up-to-128-b):
+H2C 4 KB 0.053 -> 0.182 GB/s, C2H 4 KB 0.73 -> 1.17 GB/s.
+
+Still to do: multiple outstanding reads, TLPs over 128 B, back-to-back
+transfers (sustained rate) and bidirectional traffic.
 
 ## Simulation Benchmarks
 
 Verilator, 500 MHz, from `tb/run_tests.sh bench` (`test_benchmark.cpp`):
 idealised testbench, no host or link latency.
 
-| Metric | v1 (0x0D) | v2 (0x19) | v3 (0x1A/0x1B) |
-|--------|-----------|-----------|----------------|
-| Read latency | 10 ns (5 cycles) | 12 ns (6 cycles) | 12 ns (6 cycles) |
-| Write latency | 24 ns (12 cycles) | 26 ns (13 cycles) | 26 ns (13 cycles) |
-| Read bandwidth | ~0.67 GB/s | ~0.57 GB/s | ~0.57 GB/s |
-| Write bandwidth | ~1.11 GB/s | ~0.88 GB/s | ~0.88 GB/s |
+| Metric | v1 (0x0D) | v2 (0x19) | v3 (0x1A/0x1B) | v4 (0x1D) |
+|--------|-----------|-----------|----------------|-----------|
+| Read latency | 10 ns (5 cycles) | 12 ns (6 cycles) | 12 ns (6 cycles) | 12 ns (6 cycles) |
+| Write latency | 24 ns (12 cycles) | 26 ns (13 cycles) | 26 ns (13 cycles) | 26 ns (13 cycles) |
+| Read bandwidth | ~0.67 GB/s | ~0.57 GB/s | ~0.57 GB/s | ~0.57 GB/s |
+| Write bandwidth | ~1.11 GB/s | ~0.88 GB/s | ~0.88 GB/s | ~0.88 GB/s |
 
-v2 adds one cycle of read latency (synchronous M20K RAM read).
+v2 adds one cycle of read latency (synchronous M20K RAM read). These
+benchmarks exercise BAR accesses of 8 B, which v4 does not change.
 
 ## Efficiency Analysis
 
-**Current TLP Efficiency (32-byte payload):**
+**TLP efficiency with 32-byte payloads (up to v3):**
 ```
 TLP overhead: ~20 bytes (header + DLLP + framing)
 Payload: 32 bytes
 Efficiency: 32 / (32 + 20) = 61.5%
 ```
 
-**Bottlenecks:**
-1. Single outstanding transaction (waiting for each completion)
-2. Small payload size (32 bytes vs 256B max)
-3. 64-bit AXI vs 512-bit AVST native interface
+**Bottlenecks (v4):**
+1. Single outstanding transaction (waiting for each completion): H2C 4 KB
+   is 32 round trips of ~0.7 us
+2. Payload size: 128 B vs. the 512 B MPS / MRRS the root complex allows
+3. 64-bit AXI vs 512-bit AVST native interface (4 GB/s at 500 MHz)
 
 ## Optimization Roadmap
 
 ### Phase 1: Larger Payloads (Easy)
-Increase Max Payload Size from 32B to 128B or 256B.
+Increase Max Payload Size from 32B to 128B or 256B. **128 B done in v4**
+(H2C 4 KB 3.4x, C2H 4 KB 1.6x faster; the link-efficiency column below
+matters less than the round-trip count while one read is outstanding).
 
 | Payload | Beats | Efficiency | Expected Gain |
 |---------|-------|------------|---------------|
@@ -442,6 +519,8 @@ Descriptor-based transfers for zero-copy I/O.
 | 0x19 | 17977b9 | +0.043 ns | + R-Tile credit init fix. **Design v2**, hardware-verified (see above) |
 | 0x1A | fe64b94 | +0.017 ns | + MSI-X table, bridge 1-DW/CplD fixes. MSI-X offsets wrong (bytes, IP takes QWORDs) |
 | 0x1B | fec3be3 | +0.017 ns | + MSI-X offsets fixed. **Design v3**, hardware-verified (see above) |
+| 0x1C | working tree | +0.128 ns | + completion write-back (hold +0.004 ns) |
+| 0x1D | 0df0dbe+ | +0.012 ns | + 128 B variable-length TLPs, byte-exact DMA (hold +0.007 ns). **Design v4**, hardware-verified (see above) |
 
 ## Test Commands
 
@@ -466,7 +545,12 @@ DMA_TEST_FLUSH=1 numactl --physcpubind=0 --membind=1 sudo -E ./dma_test 0000:b1:
 # DMA completed by MSI-X (v3), 100 runs, host wall clock
 sudo ./dma_test 0000:b1:00.0 irq 4096 100
 
-# FPGA time vs. time outside the FPGA for one MSI-X transfer (<= 256 B)
+# v4: 32 B TLPs (v3 behaviour) vs. 128 B, byte-exact sizes and offsets
+DMA_TEST_BURST_LEN=4 sudo -E numactl --physcpubind=24 --membind=1 ./dma_test 0000:b1:00.0 compare 4096 1000
+DMA_TEST_OFFSET=5 sudo -E ./dma_test 0000:b1:00.0 c2h 13
+DMA_TEST_ALIGN64=1 DMA_TEST_OFFSET=8 sudo -E ./dma_test 0000:b1:00.0 h2c 4088
+
+# FPGA time vs. time outside the FPGA for one MSI-X transfer (<= 512 B)
 sudo ./dma_test 0000:b1:00.0 irq_trace 256
 
 # Capture sniffer traces

@@ -10,6 +10,9 @@ rtl/
 ├── axi_ram.sv          # 4KB SRAM (M20K inference)
 ├── pcie_sniffer.sv     # PCIe TLP trace capture (128 entries)
 ├── axi_sniffer.sv      # AXI transaction trace capture (128/256 entries)
+├── msix_table.sv       # MSI-X table and PBA
+├── rx_seg_fifo.sv      # R-Tile RX: 4 segments in, one segment beat out
+├── tx_rl_adapter.sv    # R-Tile TX: readyLatency, one TLP across st0..st3
 ├── rtile_crdt.sv       # R-Tile credit manager
 └── rtile_pkg.sv        # Types and constants
 ```
@@ -39,7 +42,9 @@ Converts PCIe TLPs to/from AXI transactions.
 
 **Features:**
 - TLP header parsing (MRd, MWr, CplD)
-- Multi-CplD generation for large reads (up to 4KB, split into 32-byte chunks)
+- BAR read completions split at the 64 B Read Completion Boundary (PCIe 6.0
+  2.3.1.1): a read inside one 64 B block gets one CplD (up to 16 DW), a
+  longer read gets CplDs that end on 64 B multiples; reads up to 4 KB
 - CplD Length / Byte Count / Lower Address per request (1-DW `readl` gets a
   1-DW CplD; each CplD's Lower Address = its first byte)
 - 1-DW writes/reads at offset +4 use the upper half of the 64-bit AXI word
@@ -47,11 +52,31 @@ Converts PCIe TLPs to/from AXI transactions.
 - Auto Completer ID capture from first enumeration TLP
 - Multi-beat AXI burst support
 - MSI-X message: 1-DW MWr, Last BE = 0, 3DW header below 4 GB
+- DMA host requests of up to 16 beats (128 B): MRd, and MWr whose First/Last
+  DW byte enables come from the first/last beat AXI strobes (byte-exact
+  lengths). 3DW header below 4 GB, 4DW above.
+- CplD for DMA reads arrive as several segment beats (header beat plus
+  data-only continuation beats from `rx_seg_fifo`) and in any RCB-legal
+  split; the bridge counts QWs per CplD and per request.
+- TX: one TLP of up to 128 B per cycle (`tx_st_data` is 1024 bits, the four
+  R-Tile segments), always starting on st0.
 
-**Known limitation:** CplDs are at most 32 bytes, so a read > 32 bytes is split
-at 32-byte boundaries, not at the 64-byte Read Completion Boundary. The
-co-simulation flags this as an RCB violation. CPU loads up to 32 bytes
-(including AVX2) are not affected.
+Variable-length TLP rules and decisions: [Variable-Length TLPs](variable-tlp.md).
+
+## rx_seg_fifo.sv - RX Segment FIFO
+
+Accepts every valid R-Tile RX segment (header or data, readyLatency 27) and
+hands segments to the core one per cycle, in order. A TLP that spans several
+segments, or continues into the next cycle, comes out as consecutive beats:
+the first with `hvalid`/`sop`, data-only continuation beats with
+`hvalid = 0`, the last with `eop`.
+
+## tx_rl_adapter.sv - TX readyLatency Adapter
+
+Turns the core's valid/ready handshake into R-Tile TX beats that obey
+readyLatency 3. Takes one TLP of up to 128 B (header plus 1024 data bits) and
+drives header, SOP and `hvalid` on st0 and `dvalid`/EOP on the segments the
+TLP length needs.
 
 ## msix_table.sv - MSI-X Table and PBA
 
@@ -85,17 +110,17 @@ Bidirectional DMA between local RAM and host memory.
 **Registers (offset from 0x0000):**
 | Offset | Name       | Description                                       |
 |--------|------------|---------------------------------------------------|
-| 0x00   | ctrl       | [0] start, [1] dir (0=H2C, 1=C2H), [2] irq_en, [3] wb_en |
-| 0x08   | status     | [0] busy, [1] done (latched)                      |
+| 0x00   | ctrl       | [0] start, [1] dir (0=H2C, 1=C2H), [2] irq_en, [3] wb_en, [4] align64 |
+| 0x08   | status     | [0] busy, [1] done (latched), [2] error (last start refused) |
 | 0x10   | host_addr  | Host memory physical address (64-bit)             |
 | 0x18   | local_addr | Local RAM address (32-bit)                        |
-| 0x20   | length     | Transfer size in bytes                            |
-| 0x28   | burst_len  | AXI burst length (beats per transaction)          |
+| 0x20   | length     | Transfer size in bytes (1-4096, byte-exact)       |
+| 0x28   | burst_len  | Max beats (8 B) per chunk, 1-16, default 16 = 128 B |
 | 0x30   | wb_addr    | Host address of the completion record (64-bit)    |
 | 0x38   | wb_seq     | Completed transfers (read-only, wraps)            |
 
 **Completion:** after the data, in this order:
-1. `wb_en`: an 8-byte record `{seq[31:0], 30'b0, dir, 1}` is written to
+1. `wb_en`: an 8-byte record `{seq[31:0], 29'b0, error, dir, 1}` is written to
    `wb_addr` through the host write port (seq = `wb_seq` after this
    transfer), so it follows the C2H data MWrs (posted ordering).
 2. `status.done` is set.
@@ -109,6 +134,20 @@ waiting for an interrupt.
 **Transfer Flow:**
 - **H2C** (Host→Card): DMA issues MRd → receives CplD → writes to local RAM
 - **C2H** (Card→Host): DMA reads local RAM → issues MWr to host memory
+
+**Chunking:** each chunk is one host TLP (MRd or MWr) and one local AXI burst
+of `min(burst_len, beats left, beats to the next 4 KB host boundary,
+align64 ? beats to the next 64 B boundary : -)` beats. No TLP crosses a 4 KB
+boundary (PCIe 6.0 2.2.7; the R-Tile IP flags it as malformed). `align64` is
+optional: the first chunk ends on a 64 B boundary so later chunks cover whole
+cache lines.
+
+**Byte-exact lengths:** partial first/last beats are written with AXI strobes,
+so bytes outside `[addr, addr + length)` are not touched (in local RAM for
+H2C, in host memory through the MWr byte enables for C2H). `host_addr[2:0]`
+must equal `local_addr[2:0]`; otherwise the start is refused: no TLPs,
+`status.error` and `done` are set, the write-back record has the error bit
+and the interrupt fires as for a normal completion.
 
 ## axi_ram.sv - Local SRAM
 

@@ -16,15 +16,15 @@ module load verilator/5.024  # If using modules
 ./run.sh
 ```
 
-Runs 21 tests:
+Runs 27 tests:
 1. RAM write/read
 2. RAM multiple addresses
 3. Debug register read
 4. DMA C2H
 5. DMA H2C
 6. Multi-DW BAR read
-7. Multi-CplD read (64 bytes)
-8. Large multi-CplD read (256 bytes)
+7. BAR read of 64 bytes (one CplD, inside one 64 B RCB block)
+8. BAR read of 256 bytes (CplDs split at 64 B RCB boundaries)
 9. Odd-length read (10 DW)
 10. DMA with MSI-X
 11. PCIe Sniffer control
@@ -38,6 +38,21 @@ Runs 21 tests:
 19. C2H completion write-back (record after all data MWrs, wb_seq)
 20. H2C write-back + MSI-X ordering (data, record, interrupt)
 21. Write-back disabled (no record, n-1 behaviour)
+22. H2C byte-exact lengths and offsets (1, 3, 4, 8, 70, 72, 128, 130, 255,
+    4096 B; RAM strobes exact, guard bytes untouched)
+23. C2H byte-exact lengths and offsets (same cases; MWr First/Last BE exact,
+    guard bytes in host memory untouched)
+24. 4 KB host boundary split (no TLP crosses 4 KB, both directions)
+25. Misaligned offsets (host and local address differ in bits [2:0]) refused:
+    `status[2]` error, done, error bit in the write-back record, no TLPs
+26. H2C with random RCB-multiple and whole-request host completions
+27. `align64` (`ctrl[4]`): first TLP ends on a 64 B boundary
+
+Every TLP the design sends goes through the checker in `tb/rtile_model.h`
+(MPS, 128 B limit, read request size, 4 KB, byte enables, 3DW/4DW format).
+Host completions are split at every RCB multiple by default; test 26 uses the
+other policies. The VCD is written only with `TB_VCD=1 ./run.sh` (it reaches
+hundreds of MB).
 
 Test 10 programs MSI-X vector 0 with 32-bit writes like Linux, runs a C2H DMA
 and checks the message (3DW header, Length 1, BE F/0, address/data) arrives
@@ -52,6 +67,27 @@ after every data MWr.
 9 checks: reset state, DW-granular programming, mask/PBA, unprogrammed
 vector, backpressure (stable message until accepted), vector priority,
 coalescing, read-only PBA.
+
+### R-Tile Model Unit Test
+
+```bash
+./run_rtile_model.sh      # g++ only, no Verilator, no RTL
+```
+
+Tests `tb/rtile_model.h`, the segment model and TLP checker that `sim_server`
+uses (rules and sources in [Variable-Length TLPs](variable-tlp.md)). 35 checks:
+- TX packing round trip for every length 1..128 DW, SOP only on st0/st2, EOP
+  on the segment the length dictates
+- RX packing of random mixes: TLPs start on every segment, wrap into the next
+  cycle, at most 3 SOPs per cycle, rebuilt in order
+- violations caught: TLP starting on st1, early EOP, valid dropped inside a
+  TLP while ready (legal while not ready), data without SOP, hvalid without
+  SOP, SOP inside a TLP
+- TLP checker: MPS, read request size, 4 KB crossing, byte-enable rules,
+  3DW/4DW format
+- byte-enable aware host memory writes
+- host completion splitting (PCIe 6.0 2.3.1.1) for RCB 64/128, MPS
+  128/256/512 and all three policies
 
 ### DMA Burst Tests
 
@@ -107,6 +143,26 @@ cd host
 ./dump_debug sim msix
 ```
 
+### Segment model and options
+
+`sim_server` models the R-Tile Avalon-ST segments (UG-20316 4.3.1):
+- RX (host to FPGA): TLPs start on any of the four 256-bit segments, up to 3
+  per cycle, and continue into the next cycle
+- TX (FPGA to host): reassembled from all four segments and checked: start
+  only on st0/st2, EOP on the segment the length dictates, valid held from
+  SOP to EOP while the IP is ready
+- every TLP the design sends goes through the rule checker (MPS, read request
+  size, 4 KB crossing, byte enables, header format); violations are counted
+  and printed (`TLP RULE VIOLATIONS`)
+- memory writes honour First/Last byte enables
+
+| Option | Meaning |
+|--------|---------|
+| `-segs N` | max RX TLP starts per cycle (default 3, the R-Tile limit) |
+| `-cplsplit N` | host read completions: 0 split at every RCB multiple (default), 1 random RCB multiples, 2 whole request (up to MPS) |
+| `-rcb N`, `-mps N`, `-mrrs N` | RCB (default 64), max payload and max read request (512 B) |
+| `-seed N` | random seed (backpressure, split choice) |
+
 ### Protocol
 
 Defined in `lib/sim_protocol.h`:
@@ -146,8 +202,10 @@ tb/
 
 ### Waveform Dump
 
-Testbenches generate VCD files when tracing is enabled:
+Testbenches generate VCD files when tracing is enabled (`tb_rtile`: only with
+`TB_VCD=1`):
 ```bash
+TB_VCD=1 ./run.sh
 gtkwave pcie_axi_tb.vcd
 ```
 

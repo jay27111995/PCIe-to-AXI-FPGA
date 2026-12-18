@@ -84,7 +84,7 @@ sudo ./dma_test <device> <command> [size] [iterations]
 
 | Command               | Description                                       |
 |-----------------------|---------------------------------------------------|
-| `h2c`, `c2h`, `all`   | Polled transfer (done bit), data verified         |
+| `h2c`, `c2h`, `all`   | Polled transfer (done bit), byte-exact: any size 1-4096, every byte in the range checked and the bytes up to one QW past it must stay untouched |
 | `h2c_irq`, `c2h_irq`  | Transfer completed by MSI-X vector 0, timed       |
 | `irq`                 | Both directions with MSI-X                        |
 | `irq_trace`           | One MSI-X transfer per direction: FPGA time (sniffer) vs. host wall clock (sizes up to 256 B fit the trace) |
@@ -138,6 +138,9 @@ echo 0000:b1:00.0 | sudo tee /sys/bus/pci/drivers/vfio-pci/bind
 | Variable | Effect |
 |----------|--------|
 | `PCIE_IOMMU=auto\|iommufd\|container` | IOMMU backend (hardware) |
+| `DMA_TEST_OFFSET=N` | `dma_test h2c/c2h`: start N bytes into the buffer and the RAM (same offset on both sides, as the engine requires) |
+| `DMA_TEST_BURST_LEN=N` | `dma_test`: DMA `burst_len` (max 8 B beats per TLP, 1-16, default 16). `4` gives the 32 B TLPs of builds up to 0x1C |
+| `DMA_TEST_ALIGN64=1` | `dma_test`: set `ctrl.align64` (first TLP ends on a 64 B boundary) |
 | `DMA_TEST_FLUSH=1` | `dma_test`: `clflush` the DMA buffers before each timed transfer (NUMA / coherence experiments) |
 | `DMA_TEST_WAIT_FILE=<path>` | `dma_test`: after enabling MSI-X, wait until the file exists (lets a script move the interrupt with `/proc/irq/<n>/smp_affinity_list`) |
 | `PCIE_SIM_SOCKET=<path>` | Simulation socket |

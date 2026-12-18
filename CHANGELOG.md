@@ -1,5 +1,46 @@
 # Changelog
 
+## v4.0 - unreleased (variable-length TLPs up to 128 B, byte-exact DMA)
+
+**Hardware-verified on build 0x1D.**
+
+### Changes
+See [Variable-Length TLPs](docs/variable-tlp.md) for rules and decisions.
+- DMA: byte-exact lengths 1 B - 4 KB with AXI strobes and MWr First/Last
+  DW byte enables (no rounding up to 8 B). Chunks of up to `burst_len`
+  beats, default 16 = 128 B (was 4 = 32 B), never crossing a 4 KB host
+  boundary. Optional `ctrl[4]` = `align64`. `host_addr[2:0]` must equal
+  `local_addr[2:0]`, otherwise the start is refused: `status[2]` error,
+  done, error bit in the write-back record `{seq, 29'b0, error, dir, done}`.
+- TX: one TLP of up to 128 B per cycle across st0..st3 (`tx_rl_adapter`,
+  wrapper); MRd/MWr use the 3DW header below 4 GB.
+- RX: `rx_seg_fifo` passes data-only continuation segments as beats; the
+  bridge takes CplDs of any length up to 128 B in any RCB-legal split.
+- BAR read completions split at the 64 B RCB (one CplD for a read inside a
+  64 B block), fixing the RCB violation for reads over 32 B.
+- Co-sim: R-Tile segment model (`tb/rtile_model.h`): RX TLPs start on any
+  segment and wrap across cycles, TX TLPs reassembled from four segments
+  with the UG-20316 rules; shared TLP rule checker (MPS, MRRS, 4 KB, byte
+  enables); byte-enable memory writes; host completion splitting at every
+  RCB multiple, random or whole (`-cplsplit`). Unit test
+  `run_rtile_model.sh` (35 checks).
+- Tests: `tb_rtile` host model with the same checker and split policies,
+  tests 22-27 (byte-exact lengths and offsets, 4 KB split, misaligned
+  refusal, completion split policies, align64); `run_rx_fifo.sh` adds
+  multi-segment TLPs. `tb_rtile` writes its VCD only with `TB_VCD=1`.
+- `dma_test h2c/c2h` check byte-exact (sentinel past the end), any size;
+  `DMA_TEST_OFFSET`, `DMA_TEST_BURST_LEN`, `DMA_TEST_ALIGN64`.
+- Build 0x1D: timing met (setup +12 ps, hold +7 ps). Hardware: n-1 checks
+  with 32 B TLPs (`DMA_TEST_BURST_LEN=4`) on both IOMMU backends, 360/360
+  byte-exact transfers (odd sizes, offsets, align64), no AER errors;
+  128 B TLPs seen on the link. 128 B vs 32 B TLPs on the same bitstream:
+  H2C 4 KB 3.4x, C2H 4 KB 1.6x faster (see Performance).
+
+- **Commit:** -
+- **SOF:** `pcie-bridge-revid-0x1D-git-v1.0-73-g0df0dbe-dirty-md5-3256d98bcbda6bc2b55b7d6fb8605f8d.sof`
+  (built from the working tree on top of `0df0dbe`)
+- **Tag:** -
+
 ## v3.0 - unreleased (MSI-X DMA completion, completion write-back)
 
 **DMA completion by MSI-X interrupt, hardware-verified on build 0x1B.

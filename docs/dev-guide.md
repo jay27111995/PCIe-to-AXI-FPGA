@@ -45,6 +45,8 @@ Test individual modules in isolation with dedicated testbenches.
 | AXI RAM | `./run_burst_test.sh` | Tests axi_ram.sv burst operations |
 | DMA Engine | `./run_dma_burst_test.sh` | Tests DMA H2C/C2H with various burst lengths |
 | MSI-X Table | `./run_msix_table.sh` | Tests msix_table.sv (mask, PBA, priority) |
+| R-Tile model | `./run_rtile_model.sh` | Segment model and TLP checker used by sim_server (no RTL) |
+| RX segment FIFO | `./run_rx_fifo.sh` | rx_seg_fifo.sv: worst-case readyLatency source, single- and multi-segment TLPs (6 tests) |
 
 **When to update:**
 - When changing module interface (ports, signals)
@@ -57,7 +59,7 @@ Test the complete system with PCIe TLP simulation.
 
 | Test | Command | Description |
 |------|---------|-------------|
-| Integration | `./run.sh` | 21 end-to-end tests via tb_rtile.cpp |
+| Integration | `./run.sh` | 27 end-to-end tests via tb_rtile.cpp |
 
 **Tests included:**
 1. RAM write/read
@@ -81,6 +83,12 @@ Test the complete system with PCIe TLP simulation.
 19. C2H completion write-back (record after all data MWrs, wb_seq)
 20. H2C write-back + MSI-X ordering (data, record, interrupt)
 21. Write-back disabled (no record, n-1 behaviour)
+22. H2C byte-exact lengths and offsets (RAM strobes, guard bytes)
+23. C2H byte-exact lengths and offsets (MWr byte enables, guard bytes)
+24. 4 KB host boundary split
+25. Misaligned offsets refused (status error, write-back error bit)
+26. H2C with random and whole-request host completions
+27. align64 chunking
 
 **When to update:**
 - When changing signal encoding or trace formats
@@ -127,9 +135,11 @@ cd tb/
 # Unit tests
 ./run_burst_test.sh       # AXI RAM burst tests
 ./run_dma_burst_test.sh   # DMA engine burst tests
+./run_rx_fifo.sh          # RX segment FIFO
+./run_rtile_model.sh      # R-Tile model / TLP checker
 
 # Integration tests  
-./run.sh                  # Full system tests (21 tests)
+./run.sh                  # Full system tests (27 tests)
 
 # Full regression
 ./run_tests.sh            # Everything + benchmarks
@@ -270,12 +280,13 @@ Expected output: All tests pass with 0 failures.
 ### Medium Priority
 
 - [ ] **DMA interrupt support** - MSI-X implemented in v3 (simulation verified); hardware test pending
-- [ ] **CplD RCB splitting** - reads > 32 B are split at 32 B, not at the 64 B RCB
+- [x] **CplD RCB splitting** - BAR read completions split at the 64 B RCB (simulation verified; hardware pending, build 0x1D)
+- [ ] **run_burst_test.sh does not build** - `tb_axi_ram.cpp` writes a VCD but the script has no `--trace`; with `--trace` added 10 of 11 tests fail (stale against axi_ram.sv, also at the v3 HEAD)
 - [ ] **Larger DMA transfers** - Currently limited to 4KB RAM, could add scatter-gather for bigger transfers
 
 ### Performance Improvements (see [Performance](performance.md))
 
-1. **Larger TLPs** - Increase from 32B to 128B+ for better efficiency
+1. **Larger TLPs** - 128 B variable-length TLPs done ([Variable-Length TLPs](variable-tlp.md)); 256/512 B (multi-cycle TX) later
 2. **Multiple outstanding transactions** - Issue multiple MRd requests with tag tracking
 3. **Wider datapath** - Use 512-bit AVST native interface instead of 64-bit AXI
 4. **Scatter-gather DMA** - Descriptor-based transfers for zero-copy I/O
