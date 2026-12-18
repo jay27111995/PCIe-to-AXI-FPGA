@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <unistd.h>
 #include <vector>
@@ -42,132 +43,129 @@ bool wait_dma_done(Bar &bar, int timeout_cycles = 10000) {
 }
 
 //=============================================================================
-// H2C Test: Host memory -> FPGA RAM
+// Polled H2C / C2H tests, byte-exact
+//
+// The transfer covers [off, off + size) on both sides (off from
+// DMA_TEST_OFFSET, the same byte offset for host and local address). The
+// destination is pre-filled with a 0xEE sentinel up to one QW past the end;
+// afterwards every byte in the range must hold the pattern and every byte
+// outside it the sentinel, so a TLP that writes too many bytes is caught.
 //=============================================================================
-bool test_h2c(Bar &bar, DmaBuffer &buf, uint32_t size) {
-  printf("\n=== H2C DMA Test (Host -> FPGA) ===\n");
-  printf("Size: %u bytes, IOVA: 0x%lx\n", size, buf.iova());
+#define DMA_BURST_LEN 0x28 // chunk size in beats (1-16)
+#define CTRL_ALIGN64 0x10  // ctrl[4]: first chunk ends on a 64 B boundary
+#define SENTINEL 0xEEEEEEEEEEEEEEEEULL
 
-  // Setup: Write test pattern to host memory
-  printf("Setting up host memory with test pattern...\n");
-  for (uint32_t i = 0; i < size; i += 8)
-    buf.write64(i, 0xAABBCCDD00000000ULL | i); // H2C pattern
+static uint32_t test_offset() {
+  const char *s = getenv("DMA_TEST_OFFSET");
+  return s ? (uint32_t)strtoul(s, nullptr, 0) : 0;
+}
+static uint64_t ctrl_extra() {
+  return getenv("DMA_TEST_ALIGN64") ? CTRL_ALIGN64 : 0;
+}
 
-  // Clear destination RAM
-  printf("Clearing FPGA RAM...\n");
-  for (uint32_t i = 0; i < size && i < RAM_SIZE; i += 8) {
-    bar.write64(RAM_BASE + i, 0);
-  }
+// Byte b of the source pattern (QW q = b & ~7 holds tag | q)
+static uint8_t pattern_byte(uint64_t tag, uint32_t b) {
+  return (uint8_t)((tag | (b & ~7u)) >> (8 * (b & 7)));
+}
 
-  // Configure DMA
-  printf("Configuring DMA...\n");
-  bar.write64(DMA_HOST_ADDR, buf.iova());
-  bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
-  bar.write64(DMA_LENGTH, size);
+// QWs [0, span) cover the range plus one sentinel QW, within RAM_SIZE
+static uint32_t span_qw(uint32_t off, uint32_t size) {
+  uint32_t span = ((off + size + 7) & ~7u) + 8;
+  return span > RAM_SIZE ? RAM_SIZE : span;
+}
 
-  // Start H2C transfer (dir=0)
-  printf("Starting H2C transfer...\n");
-  auto start = std::chrono::high_resolution_clock::now();
-  bar.write64(DMA_CTRL, 0x1); // start=1, dir=0 (H2C)
-
-  // Wait for completion
-  if (!wait_dma_done(bar)) {
-    printf("  [X] FAIL: DMA timeout\n");
-    return false;
-  }
-
-  auto end = std::chrono::high_resolution_clock::now();
-  std::chrono::duration<double, std::micro> elapsed = end - start;
-
-  // Clear done
-  bar.write64(DMA_CTRL, 0);
-
-  // Verify: Read back from RAM and check
-  printf("Verifying data in FPGA RAM...\n");
+// Compare the destination QWs against pattern / sentinel, report mismatches
+static bool check_bytes(const char *where, uint64_t tag, uint32_t off,
+                        uint32_t size,
+                        const std::function<uint64_t(uint32_t)> &rd) {
   bool ok = true;
-  for (uint32_t i = 0; i < size && i < RAM_SIZE; i += 8) {
-    uint64_t expected = 0xAABBCCDD00000000ULL | i;
-    uint64_t actual = bar.read64(RAM_BASE + i);
-    if (actual != expected) {
-      printf("  Mismatch at offset 0x%x: expected 0x%016lx, got 0x%016lx\n", i,
-             expected, actual);
-      ok = false;
-      if (i > 32)
-        break; // Don't spam
+  int shown = 0;
+  for (uint32_t q = 0; q < span_qw(off, size); q += 8) {
+    uint64_t got = rd(q), exp = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+      uint32_t b = q + i;
+      uint8_t e = (b >= off && b < off + size) ? pattern_byte(tag, b) : 0xEE;
+      exp |= (uint64_t)e << (8 * i);
     }
-  }
-
-  if (ok) {
-    printf("  [OK] PASS (%.2f us)\n", elapsed.count());
-  } else {
-    printf("  [X] FAIL: Data mismatch\n");
+    if (got != exp) {
+      if (shown++ < 5)
+        printf("  Mismatch in %s at offset 0x%x: expected 0x%016lx, got "
+               "0x%016lx\n",
+               where, q, exp, got);
+      ok = false;
+    }
   }
   return ok;
 }
 
-//=============================================================================
-// C2H Test: FPGA RAM -> Host memory
-//=============================================================================
-bool test_c2h(Bar &bar, DmaBuffer &buf, uint32_t size) {
-  printf("\n=== C2H DMA Test (FPGA -> Host) ===\n");
-  printf("Size: %u bytes, IOVA: 0x%lx\n", size, buf.iova());
+static bool test_dir(Bar &bar, DmaBuffer &buf, uint32_t size, bool c2h) {
+  uint32_t off = test_offset();
+  if (off + size > RAM_SIZE) {
+    printf("  [X] FAIL: offset %u + size %u exceeds %d\n", off, size, RAM_SIZE);
+    return false;
+  }
+  const uint64_t tag = c2h ? 0xDDCCBBAA00000000ULL : 0xAABBCCDD00000000ULL;
+  printf("\n=== %s DMA Test (%s) ===\n", c2h ? "C2H" : "H2C",
+         c2h ? "FPGA -> Host" : "Host -> FPGA");
+  printf("Size: %u bytes, offset %u, IOVA: 0x%lx\n", size, off, buf.iova());
 
-  // Setup: Write test pattern to FPGA RAM
-  printf("Setting up FPGA RAM with test pattern...\n");
-  for (uint32_t i = 0; i < size && i < RAM_SIZE; i += 8) {
-    uint64_t pattern = 0xDDCCBBAA00000000ULL | i; // C2H pattern
-    bar.write64(RAM_BASE + i, pattern);
+  // Source: pattern; destination: sentinel (QWs [0, span))
+  printf("Setting up %s with test pattern...\n",
+         c2h ? "FPGA RAM" : "host memory");
+  printf("Filling %s with sentinel...\n", c2h ? "host memory" : "FPGA RAM");
+  for (uint32_t q = 0; q < span_qw(off, size); q += 8) {
+    if (c2h) {
+      bar.write64(RAM_BASE + q, tag | q);
+      buf.write64(q, SENTINEL);
+    } else {
+      buf.write64(q, tag | q);
+      bar.write64(RAM_BASE + q, SENTINEL);
+    }
   }
 
-  // Clear host memory
-  printf("Clearing host memory...\n");
-  for (uint32_t i = 0; i < size; i += 8)
-    buf.write64(i, 0);
-
-  // Configure DMA
   printf("Configuring DMA...\n");
-  bar.write64(DMA_HOST_ADDR, buf.iova());
-  bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
+  bar.write64(DMA_HOST_ADDR, buf.iova() + off);
+  bar.write64(DMA_LOCAL_ADDR, RAM_BASE + off);
   bar.write64(DMA_LENGTH, size);
 
-  // Start C2H transfer (dir=1)
-  printf("Starting C2H transfer...\n");
+  printf("Starting %s transfer...\n", c2h ? "C2H" : "H2C");
   auto start = std::chrono::high_resolution_clock::now();
-  bar.write64(DMA_CTRL, 0x3); // start=1, dir=1 (C2H)
+  bar.write64(DMA_CTRL, (c2h ? 0x3 : 0x1) | ctrl_extra());
 
-  // Wait for completion
   if (!wait_dma_done(bar)) {
     printf("  [X] FAIL: DMA timeout\n");
     return false;
   }
-
   auto end = std::chrono::high_resolution_clock::now();
   std::chrono::duration<double, std::micro> elapsed = end - start;
-
-  // Clear done
+  uint64_t status = bar.read64(DMA_STATUS);
   bar.write64(DMA_CTRL, 0);
-
-  // Verify: Read back from host memory and check
-  printf("Verifying data in host memory...\n");
-  bool ok = true;
-  for (uint32_t i = 0; i < size; i += 8) {
-    uint64_t expected = 0xDDCCBBAA00000000ULL | i;
-    uint64_t actual = buf.read64(i);
-    if (actual != expected) {
-      printf("  Mismatch at offset 0x%x: expected 0x%016lx, got 0x%016lx\n", i,
-             expected, actual);
-      ok = false;
-      if (i > 32)
-        break;
-    }
+  if (status & 4) {
+    printf("  [X] FAIL: DMA refused the transfer (status.error)\n");
+    return false;
   }
 
-  if (ok) {
+  printf("Verifying data in %s...\n", c2h ? "host memory" : "FPGA RAM");
+  bool ok = c2h ? check_bytes("host memory", tag, off, size,
+                              [&](uint32_t q) { return buf.read64(q); })
+                : check_bytes("FPGA RAM", tag, off, size, [&](uint32_t q) {
+                    return bar.read64(RAM_BASE + q);
+                  });
+  if (ok)
     printf("  [OK] PASS (%.2f us)\n", elapsed.count());
-  } else {
+  else
     printf("  [X] FAIL: Data mismatch\n");
-  }
   return ok;
+}
+
+// H2C: host memory -> FPGA RAM
+bool test_h2c(Bar &bar, DmaBuffer &buf, uint32_t size) {
+  return test_dir(bar, buf, size, false);
+}
+
+// C2H: FPGA RAM -> host memory
+bool test_c2h(Bar &bar, DmaBuffer &buf, uint32_t size) {
+  return test_dir(bar, buf, size, true);
 }
 
 //=============================================================================
@@ -256,7 +254,7 @@ static bool timed_transfer(pcie::Device &dev, DmaBuffer &buf, DmaBuffer *wb,
   bar.write64(DMA_HOST_ADDR, buf.iova());
   bar.write64(DMA_LOCAL_ADDR, RAM_BASE);
   bar.write64(DMA_LENGTH, size);
-  uint64_t ctrl = CTRL_START | (c2h ? CTRL_C2H : 0);
+  uint64_t ctrl = CTRL_START | (c2h ? CTRL_C2H : 0) | ctrl_extra();
   uint64_t exp_rec = 0;
   if (mode == Completion::Msix) {
     msix.drain(DMA_VEC);
@@ -499,6 +497,13 @@ void usage(const char *prog) {
   printf("  compare    Poll vs. MSI-X vs. write-back, both directions\n");
   printf("\nDefault size: 64 bytes, iterations: 10\n");
   printf("IOMMU backend: PCIE_IOMMU=auto|iommufd|container (hardware)\n");
+  printf("h2c/c2h: byte-exact (any size 1-4096), checks bytes outside the "
+         "range\n");
+  printf(
+      "  DMA_TEST_OFFSET=N     byte offset on host and local side (h2c/c2h)\n");
+  printf("  DMA_TEST_BURST_LEN=N  max beats (8 B) per TLP, 1-16 (4 = 32 B "
+         "TLPs)\n");
+  printf("  DMA_TEST_ALIGN64=1    ctrl.align64: first TLP ends on 64 B\n");
   printf("Example: %s sim all 256\n", prog);
 }
 
@@ -722,6 +727,17 @@ static int run(int argc, char *argv[]) {
   auto buf = dev->allocDma(RAM_SIZE, iova);
   printf("DMA buffer: IOVA 0x%lx, %zu bytes (%s)\n\n", buf->iova(), buf->size(),
          dev->backend().c_str());
+
+  // Optional engine settings (the function is reset on every open, so they
+  // apply to this run only)
+  if (const char *b = getenv("DMA_TEST_BURST_LEN")) {
+    bar.write64(DMA_BURST_LEN, strtoul(b, nullptr, 0));
+    printf("burst_len = %lu beats\n", bar.read64(DMA_BURST_LEN));
+  }
+  if (ctrl_extra())
+    printf("align64 on\n");
+  if (test_offset())
+    printf("offset %u (host and local)\n", test_offset());
 
   if (strcmp(cmd, "regs") == 0) {
     printf("=== DMA Register Test ===\n");

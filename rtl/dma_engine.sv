@@ -1,22 +1,32 @@
 //-----------------------------------------------------------------------------
 // dma_engine_burst.sv - DMA controller with burst support
 //
-// Supports configurable burst lengths for higher throughput.
-// Default burst: 8 beats = 64 bytes (1 cache line)
+// Moves `length` bytes (1 .. 4096, byte-exact) between host memory and the
+// local RAM in chunks of up to burst_len beats (8 B each, default 16 =
+// 128 B). Each chunk is one host request (one MRd / MWr TLP of up to 128 B)
+// and one local AXI burst. A chunk never crosses a 4 KB host address
+// boundary (PCIe 6.0 2.2.7); with ctrl.align64 a chunk that starts inside a
+// 64 B block ends on the block boundary, so later chunks cover whole lines.
+// Partial first/last beats use AXI write strobes (bytes outside the range
+// are not written). host_addr and local_addr must have the same byte offset
+// within 8 bytes (addr[2:0]); otherwise the transfer is refused with
+// status.error (and completes as an error, see below).
 //
 // Register Map (AXI slave):
 //   0x00: ctrl       - [0]=start, [1]=dir (0=H2C, 1=C2H), [2]=irq_en,
-//                      [3]=wb_en (completion write-back)
-//   0x08: status     - [0]=busy, [1]=done, [2]=error
+//                      [3]=wb_en (completion write-back), [4]=align64
+//   0x08: status     - [0]=busy, [1]=done, [2]=error (last start refused:
+//                      host_addr[2:0] != local_addr[2:0])
 //   0x10: host_addr  - 64-bit host memory address
 //   0x18: local_addr - 32-bit local RAM address
 //   0x20: length     - bytes to transfer
-//   0x28: burst_len  - burst length in beats (1-16, default 8)
+//   0x28: burst_len  - chunk size in beats (1-16, default 16 = 128 B)
 //   0x30: wb_addr    - 64-bit host address of the completion record
 //   0x38: wb_seq     - completed transfers (read-only, wraps)
 //
 // Completion: when a transfer's data is done and wb_en is set, an 8-byte
-// record {seq[31:0], 30'b0, dir, 1'b1} (seq = wb_seq after this transfer)
+// record {seq[31:0], 29'b0, error, dir, 1'b1} (seq = wb_seq after this
+// transfer)
 // is written to wb_addr through the host write port, i.e. behind the C2H
 // data MWrs (posted ordering). status.done and the MSI-X request (irq_en)
 // follow the record. busy stays set until the record is handed to the
@@ -25,7 +35,7 @@
 module dma_engine
   import rtile_pkg::*;
 #(
-    parameter int DEFAULT_BURST_LEN = 8  // 8 beats = 64 bytes
+    parameter int DEFAULT_BURST_LEN = 16  // 16 beats = 128 bytes = one TLP
 ) (
     input logic clk,
     input logic rst_n,
@@ -121,11 +131,18 @@ module dma_engine
   wire dir = ctrl_reg[1];     // 0=H2C, 1=C2H
   wire irq_en = ctrl_reg[2];
   wire wb_en = ctrl_reg[3];
+  wire align64 = ctrl_reg[4];
+
+  // Refused start: host and local byte offsets differ (no byte shifter)
+  wire misaligned = host_addr[2:0] != local_addr[2:0];
+  wire go = start && (length_reg != 0) && !busy;
+  logic err_done;  // refused start: completes as an error (pulse)
+  logic err_latch;  // status.error
 
   // Engine status
   logic h2c_busy, h2c_done;
   logic c2h_busy, c2h_done;
-  wire eng_done = h2c_done | c2h_done;  // data moved (1-cycle pulse)
+  wire eng_done = h2c_done | c2h_done | err_done;  // data moved / refused (pulse)
 
   // Completion write-back state (see header)
   typedef enum logic [1:0] {
@@ -153,7 +170,7 @@ module dma_engine
   end
 
   always_comb begin
-    status_reg = {30'b0, done_latch, busy};
+    status_reg = {29'b0, err_latch, done_latch, busy};
   end
 
   // Register write
@@ -228,6 +245,17 @@ module dma_engine
     end
   end
 
+  // Refused start (see header): one-cycle completion with error set
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      err_done  <= 1'b0;
+      err_latch <= 1'b0;
+    end else begin
+      err_done <= go && misaligned;
+      if (go) err_latch <= misaligned;
+    end
+  end
+
   //=========================================================================
   // Completion write-back: one 8-byte AXI write on the host port after the
   // data. Same AW-then-W sequence as dma_c2h (the bridge registers AW first).
@@ -255,7 +283,7 @@ module dma_engine
         CPL_IDLE: begin
           if (eng_done && wb_en) begin
             wb_awaddr  <= wb_addr;
-            wb_wdata   <= {wb_seq + 32'd1, 30'b0, dir, 1'b1};
+            wb_wdata   <= {wb_seq + 32'd1, 29'b0, err_latch, dir, 1'b1};
             wb_awvalid <= 1'b1;
             cpl_state  <= CPL_AW;
           end
@@ -326,11 +354,12 @@ module dma_engine
   dma_h2c u_h2c (
       .clk,
       .rst_n,
-      .start(start && !dir && !busy),
+      .start(go && !dir && !misaligned),
       .host_addr,
       .local_addr,
       .length(length_reg),
       .burst_len(burst_len_reg),
+      .align64,
       .busy(h2c_busy),
       .done(h2c_done),
       // Host read (AXI4)
@@ -368,11 +397,12 @@ module dma_engine
   dma_c2h u_c2h (
       .clk,
       .rst_n,
-      .start(start && dir && !busy),
+      .start(go && dir && !misaligned),
       .host_addr,
       .local_addr,
       .length(length_reg),
       .burst_len(burst_len_reg),
+      .align64,
       .busy(c2h_busy),
       .done(c2h_done),
       // Local read (AXI4)
@@ -407,18 +437,53 @@ module dma_engine
 endmodule
 
 //=============================================================================
-// H2C Burst Engine: Host → FPGA
-// Reads burst from host, writes burst to local RAM
+// Chunk planning shared by both engines
+//
+// beats_total = (addr[2:0] + length + 7) / 8 (8-byte beats from the 8-byte
+// aligned start); first beat strobe 0xFF << addr[2:0]; last beat strobe
+// covers bytes up to (addr[2:0] + length - 1) mod 8.
+// chunk = min(burst_len, beats left, beats to the next 4 KB host boundary,
+//             align64 && not 64 B aligned ? beats to the next 64 B boundary)
 //=============================================================================
-module dma_h2c (
+module dma_chunk (
+    input  logic [63:0] cur_host,    // 8-byte aligned
+    input  logic [29:0] beats_left,
+    input  logic [ 7:0] burst_len,   // 1..16
+    input  logic        align64,
+    output logic [ 4:0] chunk        // 1..16
+);
+  logic [9:0] to4k;  // beats to the next 4 KB boundary (1..512)
+  logic [3:0] to64;  // beats to the next 64 B boundary (1..8)
+  logic [4:0] lim;
+  always_comb begin
+    to4k = 10'd512 - {1'b0, cur_host[11:3]};
+    to64 = 4'd8 - {1'b0, cur_host[5:3]};
+    lim  = (burst_len > 8'd16) ? 5'd16 : (burst_len == 8'd0) ? 5'd1 : burst_len[4:0];
+    if (beats_left < 30'(lim)) lim = beats_left[4:0];
+    if (to4k < 10'(lim)) lim = to4k[4:0];
+    if (align64 && cur_host[5:3] != 3'd0 && {1'b0, to64} < lim) lim = {1'b0, to64};
+    chunk = lim;
+  end
+endmodule
+
+
+//=============================================================================
+// H2C Engine: Host → FPGA
+// Per chunk: one host read burst (one MRd), then one local write burst with
+// strobes on the transfer's first and last beat.
+//=============================================================================
+module dma_h2c
+  import rtile_pkg::*;
+(
     input logic clk,
     input logic rst_n,
 
     input  logic        start,
     input  logic [63:0] host_addr,
     input  logic [31:0] local_addr,
-    input  logic [31:0] length,
-    input  logic [ 7:0] burst_len,   // Beats per burst (1-16)
+    input  logic [31:0] length,      // bytes
+    input  logic [ 7:0] burst_len,   // beats per chunk (1-16)
+    input  logic        align64,
     output logic        busy,
     output logic        done,
 
@@ -452,56 +517,65 @@ module dma_h2c (
     output logic        m_local_bready
 );
 
-  // Data buffer for burst (max 16 beats)
   logic [63:0] data_buf[16];
-  logic [3:0] buf_wr_ptr, buf_rd_ptr;
-  logic [4:0] beats_buffered;
+  logic [3:0] buf_wr_ptr;
+  logic [4:0] buf_rd_ptr;
 
   typedef enum logic [3:0] {
     IDLE,
-    CALC_BURST,  // Calculate burst size for this iteration
-    RD_ADDR,     // Issue read address to host
-    RD_DATA,     // Receive read data burst
-    WR_ADDR,     // Issue write address to local
-    WR_DATA,     // Send write data burst
-    WR_RESP,     // Wait for write response
-    NEXT_BURST,  // Prepare for next burst
+    CALC_BURST,
+    RD_ADDR,
+    RD_DATA,
+    WR_ADDR,
+    WR_DATA,
+    WR_RESP,
     DONE_STATE
   } state_e;
 
   state_e state;
-  logic [63:0] cur_host;
-  logic [31:0] cur_local;
-  logic [31:0] bytes_left;
-  logic [7:0] cur_burst_len;  // Actual burst length for current iteration
-  logic [7:0] beats_to_read;
-  logic [7:0] beats_to_write;
+  logic [63:0] cur_host;  // 8-byte aligned
+  logic [31:0] cur_local;  // 8-byte aligned
+  logic [29:0] beats_left;
+  logic [4:0] chunk, chunk_next;
+  logic [4:0] beats_to_read;
+  logic [7:0] first_strb, last_strb;
+  logic first_pending;
 
-  // Beats of the current burst not yet buffered
-  wire [7:0] rd_beats_remaining = cur_burst_len - {3'b0, beats_buffered};
+  wire  last_chunk = (beats_left == 30'(chunk));
+
+  dma_chunk u_chunk (
+      .cur_host,
+      .beats_left,
+      .burst_len,
+      .align64,
+      .chunk(chunk_next)
+  );
 
   assign busy = (state != IDLE) && (state != DONE_STATE);
   assign done = (state == DONE_STATE);
 
-  // Fixed AXI parameters
   assign m_host_arsize = 3'b011;  // 8 bytes per beat
   assign m_host_arburst = 2'b01;  // INCR
   assign m_local_awsize = 3'b011;
   assign m_local_awburst = 2'b01;
-  assign m_local_wstrb = 8'hFF;
+
+  // Transfer geometry from the start registers
+  wire [32:0] span = {30'b0, host_addr[2:0]} + {1'b0, length} + 33'd7;
+  wire [ 2:0] end_off = 3'(host_addr[2:0] + length[2:0]);  // (off + len) mod 8
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       state <= IDLE;
       cur_host <= 0;
       cur_local <= 0;
-      bytes_left <= 0;
-      cur_burst_len <= 0;
+      beats_left <= 0;
+      chunk <= 0;
       beats_to_read <= 0;
-      beats_to_write <= 0;
+      first_strb <= 0;
+      last_strb <= 0;
+      first_pending <= 0;
       buf_wr_ptr <= 0;
       buf_rd_ptr <= 0;
-      beats_buffered <= 0;
       m_host_araddr <= 0;
       m_host_arlen <= 0;
       m_host_arvalid <= 0;
@@ -510,6 +584,7 @@ module dma_h2c (
       m_local_awlen <= 0;
       m_local_awvalid <= 0;
       m_local_wdata <= 0;
+      m_local_wstrb <= 0;
       m_local_wlast <= 0;
       m_local_wvalid <= 0;
       m_local_bready <= 0;
@@ -517,36 +592,28 @@ module dma_h2c (
       case (state)
         IDLE: begin
           if (start && length > 0) begin
-            cur_host <= host_addr;
-            cur_local <= local_addr;
-            bytes_left <= length;
+            cur_host <= {host_addr[63:3], 3'b0};
+            cur_local <= {local_addr[31:3], 3'b0};
+            beats_left <= span[32:3];
+            first_strb <= 8'hFF << host_addr[2:0];
+            last_strb <= (end_off == 3'd0) ? 8'hFF : (8'hFF >> (4'd8 - {1'b0, end_off}));
+            first_pending <= 1;
             state <= CALC_BURST;
           end
         end
 
         CALC_BURST: begin
-          // Calculate burst length: min(burst_len, bytes_left/8)
-          // bytes_left is in bytes, each beat is 8 bytes
-          if (((bytes_left + 7) >> 3) >= burst_len) begin
-            cur_burst_len <= burst_len;
-          end else begin
-            cur_burst_len <= 8'((bytes_left + 7) >> 3);
-          end
-
+          chunk <= chunk_next;
+          beats_to_read <= chunk_next;
           buf_wr_ptr <= 0;
-          buf_rd_ptr <= 0;
-          beats_buffered <= 0;
           state <= RD_ADDR;
         end
 
         RD_ADDR: begin
+          // One host read per chunk (one MRd of up to 128 B)
           m_host_araddr  <= cur_host;
-          // Split into host reads of at most 4 beats (32 bytes = one CplD).
-          // Request only the beats still missing from this burst.
-          m_host_arlen   <= (rd_beats_remaining > 4) ? 8'd3 : 8'(rd_beats_remaining - 1);
+          m_host_arlen   <= 8'(chunk) - 8'd1;
           m_host_arvalid <= 1;
-          beats_to_read  <= (rd_beats_remaining > 4) ? 8'd4 : 8'(rd_beats_remaining);
-
           if (m_host_arvalid && m_host_arready) begin
             m_host_arvalid <= 0;
             m_host_rready <= 1;
@@ -556,62 +623,49 @@ module dma_h2c (
 
         RD_DATA: begin
           if (m_host_rvalid && m_host_rready) begin
-            // Store data in buffer
             data_buf[buf_wr_ptr] <= m_host_rdata;
             buf_wr_ptr <= buf_wr_ptr + 1;
-            beats_buffered <= beats_buffered + 1;
             beats_to_read <= beats_to_read - 1;
-
-            // Each beat advances the host address by 8 bytes, so cur_host
-            // always points at the next unread host byte (also across
-            // sub-reads and bursts; WR_RESP must not advance it again).
             cur_host <= cur_host + 64'd8;
-
-            // Check for last beat (rlast) or beat count
-            if (m_host_rlast || beats_to_read == 1) begin
+            if (m_host_rlast || beats_to_read == 5'd1) begin
               m_host_rready <= 0;
-              // Check if we have all beats for this burst
-              if (beats_buffered + 1 >= cur_burst_len) begin
-                state <= WR_ADDR;
-              end else begin
-                // Need more data from host, issue another read
-                state <= RD_ADDR;
-              end
+              state <= WR_ADDR;
             end
           end
         end
 
         WR_ADDR: begin
-          m_local_awaddr <= cur_local;
-          m_local_awlen <= cur_burst_len - 1;
+          m_local_awaddr  <= cur_local;
+          m_local_awlen   <= 8'(chunk) - 8'd1;
           m_local_awvalid <= 1;
-          beats_to_write <= cur_burst_len;
-          buf_rd_ptr <= 0;
-
           if (m_local_awvalid && m_local_awready) begin
             m_local_awvalid <= 0;
-            // Start sending data
             m_local_wdata <= data_buf[0];
+            m_local_wstrb <= dma_beat_strb(
+                first_pending, last_chunk, 5'd0, chunk, first_strb, last_strb
+            );
             m_local_wvalid <= 1;
-            m_local_wlast <= (cur_burst_len == 1);
-            buf_rd_ptr <= 1;
+            m_local_wlast <= (chunk == 5'd1);
+            buf_rd_ptr <= 5'd1;
             state <= WR_DATA;
           end
         end
 
         WR_DATA: begin
           if (m_local_wvalid && m_local_wready) begin
-            beats_to_write <= beats_to_write - 1;
-
+            first_pending <= 0;
             if (m_local_wlast) begin
               m_local_wvalid <= 0;
               m_local_wlast <= 0;
               m_local_bready <= 1;
               state <= WR_RESP;
             end else begin
-              m_local_wdata <= data_buf[buf_rd_ptr];
-              buf_rd_ptr <= buf_rd_ptr + 1;
-              m_local_wlast <= (beats_to_write == 2);
+              m_local_wdata <= data_buf[buf_rd_ptr[3:0]];
+              m_local_wstrb <= dma_beat_strb(
+                  1'b0, last_chunk, buf_rd_ptr, chunk, first_strb, last_strb
+              );
+              m_local_wlast <= (buf_rd_ptr == chunk - 5'd1);
+              buf_rd_ptr <= buf_rd_ptr + 5'd1;
             end
           end
         end
@@ -619,13 +673,11 @@ module dma_h2c (
         WR_RESP: begin
           if (m_local_bvalid && m_local_bready) begin
             m_local_bready <= 0;
-
-            // cur_host was already advanced per beat in RD_DATA
-            cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
-
-            if (bytes_left <= ({24'b0, cur_burst_len} << 3)) state <= DONE_STATE;
+            // cur_host was advanced per beat in RD_DATA
+            cur_local <= cur_local + {24'b0, chunk, 3'b000};
+            if (last_chunk) state <= DONE_STATE;
             else begin
-              bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
+              beats_left <= beats_left - 30'(chunk);
               state <= CALC_BURST;
             end
           end
@@ -642,10 +694,13 @@ module dma_h2c (
 endmodule
 
 //=============================================================================
-// C2H Burst Engine: FPGA → Host
-// Reads burst from local RAM, writes burst to host
+// C2H Engine: FPGA → Host
+// Per chunk: one local read burst, then one host write burst (one MWr TLP of
+// up to 128 B) with strobes on the transfer's first and last beat.
 //=============================================================================
-module dma_c2h (
+module dma_c2h
+  import rtile_pkg::*;
+(
     input logic clk,
     input logic rst_n,
 
@@ -654,6 +709,7 @@ module dma_c2h (
     input  logic [31:0] local_addr,
     input  logic [31:0] length,
     input  logic [ 7:0] burst_len,
+    input  logic        align64,
     output logic        busy,
     output logic        done,
 
@@ -687,12 +743,9 @@ module dma_c2h (
     output logic        m_host_bready
 );
 
-  // Data buffer for burst (max 16 beats)
   logic [63:0] data_buf[16];
-  logic [3:0] buf_wr_ptr, buf_rd_ptr;
-  // Beats held in data_buf. 5 bits: a 16-beat burst fills the buffer and
-  // the 4-bit pointers wrap to equal values, so wr_ptr - rd_ptr can't be used.
-  logic [4:0] buf_count;
+  logic [3:0] buf_wr_ptr;
+  logic [4:0] buf_rd_ptr;
 
   typedef enum logic [3:0] {
     IDLE,
@@ -706,12 +759,23 @@ module dma_c2h (
   } state_e;
 
   state_e state;
-  logic [63:0] cur_host;
-  logic [31:0] cur_local;
-  logic [31:0] bytes_left;
-  logic [7:0] cur_burst_len;
-  logic [7:0] beats_to_read;
-  logic [7:0] beats_to_write;
+  logic [63:0] cur_host;  // 8-byte aligned
+  logic [31:0] cur_local;  // 8-byte aligned
+  logic [29:0] beats_left;
+  logic [4:0] chunk, chunk_next;
+  logic [4:0] beats_to_read;
+  logic [7:0] first_strb, last_strb;
+  logic first_pending;
+
+  wire  last_chunk = (beats_left == 30'(chunk));
+
+  dma_chunk u_chunk (
+      .cur_host,
+      .beats_left,
+      .burst_len,
+      .align64,
+      .chunk(chunk_next)
+  );
 
   assign busy = (state != IDLE) && (state != DONE_STATE);
   assign done = (state == DONE_STATE);
@@ -720,20 +784,23 @@ module dma_c2h (
   assign m_local_arburst = 2'b01;
   assign m_host_awsize = 3'b011;
   assign m_host_awburst = 2'b01;
-  assign m_host_wstrb = 8'hFF;
+
+  wire [32:0] span = {30'b0, host_addr[2:0]} + {1'b0, length} + 33'd7;
+  wire [ 2:0] end_off = 3'(host_addr[2:0] + length[2:0]);
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       state <= IDLE;
       cur_host <= 0;
       cur_local <= 0;
-      bytes_left <= 0;
-      cur_burst_len <= 0;
+      beats_left <= 0;
+      chunk <= 0;
       beats_to_read <= 0;
-      beats_to_write <= 0;
+      first_strb <= 0;
+      last_strb <= 0;
+      first_pending <= 0;
       buf_wr_ptr <= 0;
       buf_rd_ptr <= 0;
-      buf_count <= 0;
       m_local_araddr <= 0;
       m_local_arlen <= 0;
       m_local_arvalid <= 0;
@@ -742,6 +809,7 @@ module dma_c2h (
       m_host_awlen <= 0;
       m_host_awvalid <= 0;
       m_host_wdata <= 0;
+      m_host_wstrb <= 0;
       m_host_wlast <= 0;
       m_host_wvalid <= 0;
       m_host_bready <= 0;
@@ -749,29 +817,27 @@ module dma_c2h (
       case (state)
         IDLE: begin
           if (start && length > 0) begin
-            cur_host <= host_addr;
-            cur_local <= local_addr;
-            bytes_left <= length;
+            cur_host <= {host_addr[63:3], 3'b0};
+            cur_local <= {local_addr[31:3], 3'b0};
+            beats_left <= span[32:3];
+            first_strb <= 8'hFF << host_addr[2:0];
+            last_strb <= (end_off == 3'd0) ? 8'hFF : (8'hFF >> (4'd8 - {1'b0, end_off}));
+            first_pending <= 1;
             state <= CALC_BURST;
           end
         end
 
         CALC_BURST: begin
-          if (((bytes_left + 7) >> 3) >= burst_len) cur_burst_len <= burst_len;
-          else cur_burst_len <= 8'((bytes_left + 7) >> 3);
-
+          chunk <= chunk_next;
+          beats_to_read <= chunk_next;
           buf_wr_ptr <= 0;
-          buf_rd_ptr <= 0;
-          buf_count <= 0;
           state <= RD_ADDR;
         end
 
         RD_ADDR: begin
           m_local_araddr  <= cur_local;
-          m_local_arlen   <= cur_burst_len - 1;
+          m_local_arlen   <= 8'(chunk) - 8'd1;
           m_local_arvalid <= 1;
-          beats_to_read   <= cur_burst_len;
-
           if (m_local_arvalid && m_local_arready) begin
             m_local_arvalid <= 0;
             m_local_rready <= 1;
@@ -783,10 +849,8 @@ module dma_c2h (
           if (m_local_rvalid && m_local_rready) begin
             data_buf[buf_wr_ptr] <= m_local_rdata;
             buf_wr_ptr <= buf_wr_ptr + 1;
-            buf_count <= buf_count + 1;
             beats_to_read <= beats_to_read - 1;
-
-            if (m_local_rlast || beats_to_read == 1) begin
+            if (m_local_rlast || beats_to_read == 5'd1) begin
               m_local_rready <= 0;
               state <= WR_ADDR;
             end
@@ -794,75 +858,56 @@ module dma_c2h (
         end
 
         WR_ADDR: begin
-          // Bridge supports burst up to 4 beats (32 bytes per TLP)
-          // Calculate how many beats to write in this burst
-          m_host_awaddr <= cur_host;
-          // Limit to 4 beats or remaining beats, whichever is smaller
-          if (buf_count >= 4) begin
-            m_host_awlen   <= 8'd3;  // 4 beats
-            beats_to_write <= 8'd4;
-          end else begin
-            m_host_awlen   <= 8'(buf_count - 1);
-            beats_to_write <= 8'(buf_count);
-          end
+          // One host write burst per chunk = one MWr TLP
+          m_host_awaddr  <= cur_host;
+          m_host_awlen   <= 8'(chunk) - 8'd1;
           m_host_awvalid <= 1;
-          state <= WR_DATA_BURST;
+          buf_rd_ptr     <= 5'd0;
+          state          <= WR_DATA_BURST;
         end
 
         WR_DATA_BURST: begin
-          // Wait for AW to be accepted, then send W beats
-          if (m_host_awvalid && m_host_awready) begin
-            m_host_awvalid <= 0;
-          end
+          // AW first, then the W beats (the bridge registers AW before W)
+          if (m_host_awvalid && m_host_awready) m_host_awvalid <= 0;
 
-          // Send W beat when AW accepted or already accepted
-          if (!m_host_awvalid || (m_host_awvalid && m_host_awready)) begin
+          if (!m_host_awvalid || m_host_awready) begin
             if (!m_host_wvalid) begin
-              m_host_wdata  <= data_buf[buf_rd_ptr];
+              m_host_wdata <= data_buf[buf_rd_ptr[3:0]];
+              m_host_wstrb <= dma_beat_strb(
+                  first_pending, last_chunk, buf_rd_ptr, chunk, first_strb, last_strb
+              );
               m_host_wvalid <= 1;
-              m_host_wlast  <= (beats_to_write == 1);
+              m_host_wlast <= (buf_rd_ptr == chunk - 5'd1);
             end
           end
 
-          // W beat accepted
           if (m_host_wvalid && m_host_wready) begin
-            buf_rd_ptr <= buf_rd_ptr + 1;
-            buf_count <= buf_count - 1;
-            beats_to_write <= beats_to_write - 1;
-
+            first_pending <= 0;
             if (m_host_wlast) begin
               m_host_wvalid <= 0;
               m_host_wlast <= 0;
               m_host_bready <= 1;
               state <= WR_RESP;
             end else begin
-              // Send next beat
-              m_host_wdata <= data_buf[buf_rd_ptr+1];
-              m_host_wlast <= (beats_to_write == 2);
+              m_host_wdata <= data_buf[buf_rd_ptr[3:0]+4'd1];
+              m_host_wstrb <= dma_beat_strb(
+                  1'b0, last_chunk, buf_rd_ptr + 5'd1, chunk, first_strb, last_strb
+              );
+              m_host_wlast <= (buf_rd_ptr + 5'd1 == chunk - 5'd1);
             end
+            buf_rd_ptr <= buf_rd_ptr + 5'd1;
           end
         end
 
         WR_RESP: begin
           if (m_host_bvalid && m_host_bready) begin
             m_host_bready <= 0;
-            // Update host address by bytes written (beats * 8)
-            cur_host <= cur_host + ({24'b0, 8'(m_host_awlen + 1)} << 3);
-
-            // Check if more beats in buffer to write
-            if (buf_count != 0) begin
-              // More data in buffer, issue another write burst
-              state <= WR_ADDR;
-            end else begin
-              // Buffer empty, update counters and check if done
-              // bytes_transferred = cur_burst_len * 8
-              cur_local <= cur_local + ({24'b0, cur_burst_len} << 3);
-
-              if (bytes_left <= ({24'b0, cur_burst_len} << 3)) state <= DONE_STATE;
-              else begin
-                bytes_left <= bytes_left - ({24'b0, cur_burst_len} << 3);
-                state <= CALC_BURST;
-              end
+            cur_host <= cur_host + {56'b0, chunk, 3'b000};
+            cur_local <= cur_local + {24'b0, chunk, 3'b000};
+            if (last_chunk) state <= DONE_STATE;
+            else begin
+              beats_left <= beats_left - 30'(chunk);
+              state <= CALC_BURST;
             end
           end
         end

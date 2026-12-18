@@ -1,21 +1,39 @@
 #include "Vtop.h"
+#include "rtile_model.h"
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <map>
+#include <string>
 #include <vector>
 #include <verilated.h>
 #include <verilated_vcd_c.h>
 
 Vtop *dut;
-VerilatedVcdC *trace;
+VerilatedVcdC *trace = nullptr;
 int cycle = 0;
-std::map<uint64_t, uint64_t> host_mem;
+rtile::MemMap host_mem; // QW-addressed host memory
 
-struct PendingCpl {
-  uint8_t tag;
-  uint16_t length_dw; // Length in DWs
-  uint64_t data[4];   // Up to 4 QWs (8 DW = 32 bytes)
+// Host -> DUT segment beats (top's RX port is one 256-bit segment per cycle;
+// a TLP longer than 8 DW arrives as a header beat followed by data beats)
+struct RxBeat {
+  uint32_t hdr[4] = {0, 0, 0, 0};
+  uint32_t data[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  bool hvalid = false, dvalid = false, sop = false, eop = false;
 };
-std::vector<PendingCpl> pending_cpls;
+std::deque<RxBeat> rx_beats;
+// Beats queued / driven onto the RX port so far (in queue order; the DUT
+// takes a driven beat at the next edge)
+static uint64_t rx_pushed = 0, rx_driven = 0;
+
+// Host completion splitting for DMA reads (rtile::split_completions policy):
+// 0 = at every 64 B RCB boundary, 1 = random RCB multiples, 2 = whole request
+int cpl_policy = 0;
+static uint32_t tb_rng = 1;
+static uint32_t tb_rand() {
+  tb_rng = tb_rng * 1664525u + 1013904223u;
+  return tb_rng >> 8;
+}
 
 // Every posted write (MWr) the DUT sends, in TX order
 struct MwrLog {
@@ -27,9 +45,93 @@ struct MwrLog {
   uint32_t dw0;
 };
 std::vector<MwrLog> mwr_log;
+// Every memory read (MRd) the DUT sends: address and length in bytes
+struct MrdLog {
+  uint64_t addr;
+  int bytes;
+};
+std::vector<MrdLog> mrd_log;
+
+// TLP rule violations in what the DUT sends (rtile::check_request)
+std::vector<std::string> tlp_violations;
+static rtile::Limits tb_limits;        // MPS / MRRS 512, RCB 64 (this host)
+static const int DESIGN_MAX_TLP = 128; // our TLPs are at most 128 B
 
 // x86 MSI window: MWr to 0xFEExxxxx is an interrupt message, not memory
 static bool is_msi_addr(uint64_t a) { return (a >> 20) == 0xFEE; }
+
+// Queue the completions for a DMA read as segment beats
+static void queue_completions(uint8_t tag, uint64_t addr, int bytes) {
+  int remaining = bytes;
+  uint64_t a = addr;
+  for (int n :
+       rtile::split_completions(addr, bytes, tb_limits.rcb, tb_limits.mps,
+                                cpl_policy, [] { return tb_rand(); })) {
+    int dws = (n + 3) / 4;
+    std::vector<uint32_t> pl;
+    for (int i = 0; i < dws; i++)
+      pl.push_back(rtile::mem_read_dw(host_mem, (a & ~3ULL) + 4 * i));
+    int nbeats = (dws + 7) / 8;
+    for (int bt = 0; bt < nbeats; bt++) {
+      RxBeat b;
+      if (bt == 0) {
+        b.hvalid = b.sop = true;
+        b.hdr[3] = (0b010u << 29) | (0b01010u << 24) | (uint32_t)dws;
+        b.hdr[2] = (0x0100u << 16) | (uint32_t)(remaining & 0xFFF);
+        b.hdr[1] =
+            (0x0100u << 16) | ((uint32_t)tag << 8) | (uint32_t)(a & 0x7F);
+      }
+      b.dvalid = true;
+      for (int i = 0; i < 8 && bt * 8 + i < dws; i++)
+        b.data[i] = pl[bt * 8 + i];
+      b.eop = (bt == nbeats - 1);
+      rx_beats.push_back(b);
+      rx_pushed++;
+    }
+    a += n;
+    remaining -= n;
+  }
+}
+
+// One TLP the DUT transmitted (top's TX port: one TLP per cycle, up to 1024
+// bits of payload)
+static void handle_tx_tlp() {
+  rtile::Tlp t;
+  for (int i = 0; i < 4; i++)
+    t.hdr[i] = dut->tx_st_hdr[i];
+  if (t.has_data())
+    for (int i = 0; i < t.len_dw() && i < 32; i++)
+      t.payload.push_back(dut->tx_st_data[i]);
+  if (!t.is_mem())
+    return; // completions for BAR reads are checked by the tests
+  for (const std::string &m : rtile::check_request(t, tb_limits))
+    tlp_violations.push_back(m);
+  if (t.len_dw() * 4 > DESIGN_MAX_TLP)
+    tlp_violations.push_back(
+        "TLP over 128 B: " + std::to_string(t.len_dw() * 4) + " B");
+  uint64_t addr = t.addr();
+  if (!t.has_data()) { // MRd from the DMA
+    uint8_t tag = (t.hdr[2] >> 8) & 0xFF;
+    mrd_log.push_back({addr, t.len_dw() * 4});
+    queue_completions(tag, addr, t.len_dw() * 4);
+  } else {
+    mwr_log.push_back({cycle, t.is_4dw(), addr, (uint16_t)t.len_dw(), t.fbe(),
+                       t.lbe(), t.payload.empty() ? 0u : t.payload[0]});
+    if (!is_msi_addr(addr)) // interrupts are only logged
+      rtile::mem_apply_write(host_mem, t);
+  }
+}
+
+static void drive_rx(const RxBeat &b) {
+  for (int i = 0; i < 4; i++)
+    dut->rx_st_hdr[i] = b.hdr[i];
+  for (int i = 0; i < 8; i++)
+    dut->rx_st_data[i] = b.data[i];
+  dut->rx_st_sop = b.sop;
+  dut->rx_st_eop = b.eop;
+  dut->rx_st_hvalid = b.hvalid;
+  dut->rx_st_dvalid = b.dvalid;
+}
 
 void tick() {
   // HIP side of the RX credit init handshake: ack init (R-Tile protocol)
@@ -37,136 +139,61 @@ void tick() {
   dut->rx_dcrdt_init_ack = dut->rx_dcrdt_init;
   dut->clk = 0;
   dut->eval();
-  trace->dump(cycle * 10);
+  if (trace)
+    trace->dump(cycle * 10);
   dut->clk = 1;
   dut->eval();
-  trace->dump(cycle * 10 + 5);
+  if (trace)
+    trace->dump(cycle * 10 + 5);
   cycle++;
 
-  // Handle DMA TLP requests (now supports multi-beat)
-  if (dut->tx_st_hvalid && dut->tx_st_sop) {
-    uint32_t dw0 = dut->tx_st_hdr[3];
-    uint8_t fmt = (dw0 >> 29) & 0x7;
-    uint8_t type = (dw0 >> 24) & 0x1F;
-    uint16_t length_dw = dw0 & 0x3FF;  // Length in DWs
-    int num_qws = (length_dw + 1) / 2; // Number of 64-bit words
+  if (dut->tx_st_hvalid && dut->tx_st_sop)
+    handle_tx_tlp();
 
-    if (fmt == 0b001 && type == 0b00000) { // MRd64 (variable length)
-      uint8_t tag = (dut->tx_st_hdr[2] >> 8) & 0xFF;
-      uint64_t addr =
-          ((uint64_t)dut->tx_st_hdr[1] << 32) | (dut->tx_st_hdr[0] & ~3ULL);
-      // Queue multiple QWs for multi-beat read
-      PendingCpl cpl;
-      cpl.tag = tag;
-      cpl.length_dw = length_dw;
-      for (int i = 0; i < num_qws && i < 4; i++) {
-        cpl.data[i] = host_mem[addr + i * 8];
-      }
-      pending_cpls.push_back(cpl);
-    } else if ((fmt == 0b011 || fmt == 0b010) && type == 0b00000) {
-      // MWr, 4DW (64-bit address) or 3DW (32-bit address) header
-      uint64_t addr = (fmt == 0b011) ? (((uint64_t)dut->tx_st_hdr[1] << 32) |
-                                        (dut->tx_st_hdr[0] & ~3ULL))
-                                     : (uint64_t)(dut->tx_st_hdr[1] & ~3u);
-      uint32_t dw1 = dut->tx_st_hdr[2];
-      mwr_log.push_back({cycle, fmt == 0b011, addr, length_dw,
-                         (uint8_t)(dw1 & 0xF), (uint8_t)((dw1 >> 4) & 0xF),
-                         dut->tx_st_data[0]});
-      // Write multiple QWs from tx_st_data (interrupts are only logged)
-      for (int i = 0; i < num_qws && i < 4 && !is_msi_addr(addr); i++) {
-        uint64_t data = ((uint64_t)dut->tx_st_data[i * 2 + 1] << 32) |
-                        dut->tx_st_data[i * 2];
-        host_mem[addr + i * 8] = data;
-      }
-    }
-  }
-
-  // Send completions only when bridge is ready to accept
-  if (!pending_cpls.empty() && dut->rx_st_ready) {
-    auto &cpl = pending_cpls[0];
-    int byte_count = cpl.length_dw * 4;
-    // CplD header: Fmt=010, Type=01010, Length=length_dw
-    dut->rx_st_hdr[3] = (0b010 << 29) | (0b01010 << 24) | cpl.length_dw;
-    dut->rx_st_hdr[2] = (0x0100 << 16) | byte_count; // Completer ID, byte count
-    dut->rx_st_hdr[1] = (0x0100 << 16) | (cpl.tag << 8); // Requester ID, tag
-    dut->rx_st_hdr[0] = 0;                               // Lower addr
-    // Pack data QWs into rx_st_data (256 bits = 4 QWs)
-    for (int i = 0; i < 4; i++) {
-      dut->rx_st_data[i * 2] = cpl.data[i] & 0xFFFFFFFF;
-      dut->rx_st_data[i * 2 + 1] = (cpl.data[i] >> 32) & 0xFFFFFFFF;
-    }
-    dut->rx_st_sop = 1;
-    dut->rx_st_eop = 1;
-    dut->rx_st_hvalid = 1;
-    dut->rx_st_dvalid = 1;
-    pending_cpls.erase(pending_cpls.begin());
+  // Present the next completion beat only when the bridge accepts it
+  if (!rx_beats.empty() && dut->rx_st_ready) {
+    drive_rx(rx_beats.front());
+    rx_beats.pop_front();
+    rx_driven++;
   } else if (dut->rx_st_ready) {
-    // Only clear signals when ready (so we don't clear them while presenting a
-    // TLP)
-    for (int i = 0; i < 4; i++)
-      dut->rx_st_hdr[i] = 0;
-    for (int i = 0; i < 8; i++)
-      dut->rx_st_data[i] = 0;
-    dut->rx_st_sop = 0;
-    dut->rx_st_eop = 0;
-    dut->rx_st_hvalid = 0;
-    dut->rx_st_dvalid = 0;
+    drive_rx(RxBeat());
   }
+}
+
+// Host -> DUT request: queued behind completions already in flight (one RX
+// link), returns once the DUT has taken it
+void rx_send(const RxBeat &b) {
+  rx_beats.push_back(b);
+  uint64_t id = ++rx_pushed;
+  while (rx_driven < id)
+    tick();
+  tick(); // the edge that consumes it
 }
 
 void send_mwr(uint32_t addr, uint64_t data) {
-  // Wait for rx_st_ready before sending TLP
-  while (!dut->rx_st_ready)
-    tick();
-
-  dut->rx_st_hdr[3] = (0b011 << 29) | (0b00000 << 24) | 2;
-  dut->rx_st_hdr[2] = (0x0200 << 16) | 0xFF;
-  dut->rx_st_hdr[1] = 0;
-  dut->rx_st_hdr[0] = addr & ~3; // 4-byte align (PCIe requirement)
-  // For 64-bit AXI: data position depends on address bit 2
-  // Bridge will use brg_awaddr[2] to select which 32-bit half
+  // 2-DW MWr (8-byte store). The bridge uses addr[2] to pick the half of the
+  // 64-bit word, so an upper-half write carries its data in DW1.
+  RxBeat b;
+  b.hvalid = b.sop = b.eop = b.dvalid = true;
+  b.hdr[3] = (0b011u << 29) | (0b00000u << 24) | 2;
+  b.hdr[2] = (0x0200u << 16) | 0xFF;
+  b.hdr[0] = addr & ~3u; // 4-byte align (PCIe requirement)
   if (addr & 4) {
-    // Writing to upper half of 64-bit word
-    dut->rx_st_data[0] = 0;
-    dut->rx_st_data[1] = data & 0xFFFFFFFF;
+    b.data[1] = (uint32_t)data;
   } else {
-    // Writing to lower half (or full 64-bit)
-    dut->rx_st_data[0] = data & 0xFFFFFFFF;
-    dut->rx_st_data[1] = (data >> 32) & 0xFFFFFFFF;
+    b.data[0] = (uint32_t)data;
+    b.data[1] = (uint32_t)(data >> 32);
   }
-  dut->rx_st_sop = 1;
-  dut->rx_st_eop = 1;
-  dut->rx_st_hvalid = 1;
-  dut->rx_st_dvalid = 1;
-  dut->rx_st_bar = 0;
-  tick();
-  // Clear valid signals after presenting TLP
-  dut->rx_st_sop = 0;
-  dut->rx_st_eop = 0;
-  dut->rx_st_hvalid = 0;
-  dut->rx_st_dvalid = 0;
+  rx_send(b);
 }
 
 void send_mrd(uint32_t addr, uint8_t tag, uint16_t len_dw = 2) {
-  // Wait for rx_st_ready before sending TLP
-  while (!dut->rx_st_ready)
-    tick();
-
-  dut->rx_st_hdr[3] = (0b001 << 29) | (0b00000 << 24) | (len_dw & 0x3FF);
-  dut->rx_st_hdr[2] = (0x0200 << 16) | (tag << 8) | 0xFF;
-  dut->rx_st_hdr[1] = 0;
-  dut->rx_st_hdr[0] = addr & ~3;
-  dut->rx_st_sop = 1;
-  dut->rx_st_eop = 1;
-  dut->rx_st_hvalid = 1;
-  dut->rx_st_dvalid = 0;
-  dut->rx_st_bar = 0;
-  tick();
-  // Clear valid signals after presenting TLP
-  dut->rx_st_sop = 0;
-  dut->rx_st_eop = 0;
-  dut->rx_st_hvalid = 0;
-  dut->rx_st_dvalid = 0;
+  RxBeat b;
+  b.hvalid = b.sop = b.eop = true;
+  b.hdr[3] = (0b001u << 29) | (0b00000u << 24) | (len_dw & 0x3FF);
+  b.hdr[2] = (0x0200u << 16) | ((uint32_t)tag << 8) | 0xFF;
+  b.hdr[0] = addr & ~3u;
+  rx_send(b);
 }
 
 bool wait_cpld(uint8_t exp_tag, uint64_t exp_data, int timeout = 30,
@@ -234,8 +261,8 @@ bool wait_cpld_multi(uint8_t exp_tag, uint64_t *out_data, int num_qw,
         uint8_t tag = (dut->tx_st_hdr[1] >> 8) & 0xFF;
         printf("    CplD: tag=0x%02x (exp 0x%02x), len=%d DW\n", tag, exp_tag,
                len);
-        // Extract data from tx_st_data (256 bits = 8 DW = 4 QW)
-        for (int q = 0; q < num_qw && q < 4; q++) {
+        // Extract data from tx_st_data (up to 16 QW = 128 B)
+        for (int q = 0; q < num_qw && q < 16; q++) {
           out_data[q] = ((uint64_t)dut->tx_st_data[q * 2 + 1] << 32) |
                         dut->tx_st_data[q * 2];
           printf("      QW%d: 0x%016lx\n", q, out_data[q]);
@@ -251,45 +278,23 @@ bool wait_cpld_multi(uint8_t exp_tag, uint64_t *out_data, int num_qw,
 // 1-DW MWr exactly as a CPU writel() produces it: Length=1, First BE=F,
 // Last BE=0, payload in data DW0 regardless of address bit 2.
 void send_mwr32(uint32_t addr, uint32_t data) {
-  while (!dut->rx_st_ready)
-    tick();
-  dut->rx_st_hdr[3] = (0b011 << 29) | (0b00000 << 24) | 1;
-  dut->rx_st_hdr[2] = (0x0200 << 16) | 0x0F; // LBE=0, FBE=F
-  dut->rx_st_hdr[1] = 0;
-  dut->rx_st_hdr[0] = addr & ~3;
-  for (int i = 0; i < 8; i++)
-    dut->rx_st_data[i] = 0;
-  dut->rx_st_data[0] = data;
-  dut->rx_st_sop = 1;
-  dut->rx_st_eop = 1;
-  dut->rx_st_hvalid = 1;
-  dut->rx_st_dvalid = 1;
-  dut->rx_st_bar = 0;
-  tick();
-  dut->rx_st_sop = 0;
-  dut->rx_st_eop = 0;
-  dut->rx_st_hvalid = 0;
-  dut->rx_st_dvalid = 0;
+  RxBeat b;
+  b.hvalid = b.sop = b.eop = b.dvalid = true;
+  b.hdr[3] = (0b011u << 29) | (0b00000u << 24) | 1;
+  b.hdr[2] = (0x0200u << 16) | 0x0F; // LBE=0, FBE=F
+  b.hdr[0] = addr & ~3u;
+  b.data[0] = data;
+  rx_send(b);
 }
 
 // 1-DW MRd as a CPU readl() produces it: Length=1, First BE=F, Last BE=0
 void send_mrd32(uint32_t addr, uint8_t tag) {
-  while (!dut->rx_st_ready)
-    tick();
-  dut->rx_st_hdr[3] = (0b001 << 29) | (0b00000 << 24) | 1;
-  dut->rx_st_hdr[2] = (0x0200 << 16) | (tag << 8) | 0x0F;
-  dut->rx_st_hdr[1] = 0;
-  dut->rx_st_hdr[0] = addr & ~3;
-  dut->rx_st_sop = 1;
-  dut->rx_st_eop = 1;
-  dut->rx_st_hvalid = 1;
-  dut->rx_st_dvalid = 0;
-  dut->rx_st_bar = 0;
-  tick();
-  dut->rx_st_sop = 0;
-  dut->rx_st_eop = 0;
-  dut->rx_st_hvalid = 0;
-  dut->rx_st_dvalid = 0;
+  RxBeat b;
+  b.hvalid = b.sop = b.eop = true;
+  b.hdr[3] = (0b001u << 29) | (0b00000u << 24) | 1;
+  b.hdr[2] = (0x0200u << 16) | ((uint32_t)tag << 8) | 0x0F;
+  b.hdr[0] = addr & ~3u;
+  rx_send(b);
 }
 
 // Completion header fields as the root complex checks them
@@ -298,7 +303,7 @@ struct CplInfo {
   uint16_t len_dw;
   uint16_t byte_count;
   uint8_t lower_addr;
-  uint32_t dw[8];
+  uint32_t dw[32];
 };
 
 bool wait_cpl_info(uint8_t exp_tag, CplInfo &ci, int timeout = 60) {
@@ -311,7 +316,7 @@ bool wait_cpl_info(uint8_t exp_tag, CplInfo &ci, int timeout = 60) {
         ci.len_dw = dw0 & 0x3FF;
         ci.byte_count = dut->tx_st_hdr[2] & 0xFFF;
         ci.lower_addr = dut->tx_st_hdr[1] & 0x7F;
-        for (int d = 0; d < 8; d++)
+        for (int d = 0; d < 32; d++)
           ci.dw[d] = dut->tx_st_data[d];
         return ci.tag == exp_tag;
       }
@@ -365,10 +370,14 @@ void dma_start(uint64_t host, uint32_t local, uint32_t len, uint32_t ctrl) {
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
   dut = new Vtop;
-  trace = new VerilatedVcdC;
+  // Waveform only on request: the full run is millions of cycles
+  // (TB_VCD=1 ./run.sh writes pcie_axi_tb.vcd)
   Verilated::traceEverOn(true);
-  dut->trace(trace, 99);
-  trace->open("pcie_axi_tb.vcd");
+  if (getenv("TB_VCD")) {
+    trace = new VerilatedVcdC;
+    dut->trace(trace, 99);
+    trace->open("pcie_axi_tb.vcd");
+  }
 
   // Init
   dut->clk = 0;
@@ -586,32 +595,35 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 10; i++)
     tick();
 
-  // Request 16 DW (64 bytes) - should get 2 CplDs of 8 DW each
+  // Request 16 DW (64 bytes) at a 64 B aligned address: the request does not
+  // cross the 64 B Read Completion Boundary, so it must be completed with ONE
+  // CplD of 16 DW (PCIe 6.0 2.3.1.1)
   send_mrd(0x1500, 0x50, 16);
-  uint64_t cpl1[4], cpl2[4];
-  bool got_cpl1 = wait_cpld_multi(0x50, cpl1, 4);
-  bool got_cpl2 = wait_cpld_multi(0x50, cpl2, 4);
-  if (got_cpl1 && got_cpl2) {
+  {
+    CplInfo ci;
+    bool got = wait_cpl_info(0x50, ci);
     bool ok =
-        (cpl1[0] == 0x0001000200030004) && (cpl1[3] == 0x000D000E000F0010) &&
-        (cpl2[0] == 0x0011001200130014) && (cpl2[3] == 0x001D001E001F0020);
-    if (ok) {
-      printf("  [OK] PASS (2 CplDs received)\n");
+        got && ci.len_dw == 16 && ci.byte_count == 64 && ci.lower_addr == 0x00;
+    static const uint64_t exp7[8] = {0x0001000200030004, 0x0005000600070008,
+                                     0x0009000A000B000C, 0x000D000E000F0010,
+                                     0x0011001200130014, 0x0015001600170018,
+                                     0x0019001A001B001C, 0x001D001E001F0020};
+    for (int q = 0; q < 8 && ok; q++)
+      ok &= (((uint64_t)ci.dw[q * 2 + 1] << 32) | ci.dw[q * 2]) == exp7[q];
+    // ... and nothing else for that tag
+    CplInfo extra;
+    bool more = wait_cpl_info(0x50, extra, 40);
+    if (ok && !more) {
+      printf("  [OK] PASS (one 16 DW CplD)\n");
       pass++;
     } else {
-      printf("  [X] FAIL (data mismatch)\n");
-      printf("    Expected cpl1[0]=0x0001000200030004, got 0x%016lx\n",
-             cpl1[0]);
-      printf("    Expected cpl2[0]=0x0011001200130014, got 0x%016lx\n",
-             cpl2[0]);
+      printf("  [X] FAIL (got=%d len=%u bc=%u la=0x%02x extra=%d)\n", got,
+             ci.len_dw, ci.byte_count, ci.lower_addr, more);
       fail++;
     }
-  } else {
-    printf("  [X] FAIL (didn't receive 2 CplDs)\n");
-    fail++;
   }
 
-  // Test 8: 256-byte read (64 DW = 8 CplDs)
+  // Test 8: 256-byte read (64 DW = 4 CplDs of 16 DW, split at the 64 B RCB)
   printf("Test 8: Large multi-CplD BAR read (256 bytes)\n");
   // Write pattern: address offset as data at each 8-byte location
   for (int i = 0; i < 32; i++) {
@@ -622,16 +634,16 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 10; i++)
     tick();
 
-  // Request 64 DW (256 bytes) - should get 8 CplDs of 8 DW (32 bytes) each
+  // Request 64 DW (256 bytes) - 4 CplDs of 16 DW (64 bytes) each
   send_mrd(0x1600, 0x60, 64);
   int cpld_count = 0;
   bool data_ok = true;
-  for (int cpl = 0; cpl < 8 && data_ok; cpl++) {
-    uint64_t data[4];
-    if (wait_cpld_multi(0x60, data, 4, 100)) {
+  for (int cpl = 0; cpl < 4 && data_ok; cpl++) {
+    uint64_t data[8];
+    if (wait_cpld_multi(0x60, data, 8, 100)) {
       cpld_count++;
       // Check first QW of each CplD
-      uint64_t expected = 0x1600 + cpl * 32; // Each CplD covers 32 bytes
+      uint64_t expected = 0x1600 + cpl * 64; // Each CplD covers 64 bytes
       if (data[0] != expected) {
         printf("    CplD %d: expected first QW=0x%lx, got 0x%016lx\n", cpl,
                expected, data[0]);
@@ -642,7 +654,7 @@ int main(int argc, char **argv) {
       data_ok = false;
     }
   }
-  if (cpld_count == 8 && data_ok) {
+  if (cpld_count == 4 && data_ok) {
     printf("  [OK] PASS (%d CplDs received)\n", cpld_count);
     pass++;
   } else {
@@ -650,28 +662,27 @@ int main(int argc, char **argv) {
     fail++;
   }
 
-  // Test 9: Odd-length read (10 DW = 40 bytes = 1 full CplD + 1 partial)
+  // Test 9: Odd-length read (10 DW = 40 bytes) inside one 64 B block -> one
+  // 10 DW CplD
   printf("Test 9: Odd-length BAR read (10 DW = 40 bytes)\n");
   // Reuse data from 0x1600 area
   send_mrd(0x1600, 0x70, 10); // 10 DW = 40 bytes
-  uint64_t odd1[4], odd2[4];
-  bool got_odd1 = wait_cpld_multi(0x70, odd1, 4); // First CplD: 8 DW
-  bool got_odd2 = wait_cpld_multi(0x70, odd2, 1); // Second CplD: 2 DW
-  if (got_odd1 && got_odd2) {
-    // First CplD should have 8 DW, second should have 2 DW
-    bool ok = (odd1[0] == 0x1600) && (odd2[0] == 0x1620);
-    if (ok) {
-      printf("  [OK] PASS (8 DW + 2 DW CplDs)\n");
+  {
+    CplInfo ci;
+    bool got = wait_cpl_info(0x70, ci);
+    uint64_t q0 = ((uint64_t)ci.dw[1] << 32) | ci.dw[0];
+    uint64_t q4 = ((uint64_t)ci.dw[9] << 32) | ci.dw[8];
+    CplInfo extra;
+    bool more = wait_cpl_info(0x70, extra, 40);
+    if (got && ci.len_dw == 10 && ci.byte_count == 40 && q0 == 0x1600 &&
+        q4 == 0x1620 && !more) {
+      printf("  [OK] PASS (one 10 DW CplD)\n");
       pass++;
     } else {
-      printf("  [X] FAIL (data mismatch: odd1[0]=0x%lx, odd2[0]=0x%lx)\n",
-             odd1[0], odd2[0]);
+      printf("  [X] FAIL (got=%d len=%u bc=%u q0=0x%lx q4=0x%lx extra=%d)\n",
+             got, ci.len_dw, ci.byte_count, q0, q4, more);
       fail++;
     }
-  } else {
-    printf("  [X] FAIL (didn't get 2 CplDs: got1=%d got2=%d)\n", got_odd1,
-           got_odd2);
-    fail++;
   }
 
   // Test 10: MSI-X interrupt on C2H DMA completion
@@ -974,15 +985,17 @@ test13:
   {
     bool ok = true;
     CplInfo a, b, c;
-    // 64 B read at 0x1000 -> 2 CplDs: (8 DW, BC 64, LA 0x00), (8, 32, 0x20)
-    send_mrd(0x1000, 0x63, 16);
+    // 64 B read at 0x1020 crosses the 64 B RCB at 0x1040 -> 2 CplDs:
+    // (8 DW, BC 64, LA 0x20), (8 DW, BC 32, LA 0x40)
+    send_mrd(0x1020, 0x63, 16);
     ok &= wait_cpl_info(0x63, a) && a.len_dw == 8 && a.byte_count == 64 &&
-          a.lower_addr == 0x00;
+          a.lower_addr == 0x20;
     ok &= wait_cpl_info(0x63, b) && b.len_dw == 8 && b.byte_count == 32 &&
-          b.lower_addr == 0x20;
-    printf("    64B: [len=%u bc=%u la=0x%02x] [len=%u bc=%u la=0x%02x]\n",
-           a.len_dw, a.byte_count, a.lower_addr, b.len_dw, b.byte_count,
-           b.lower_addr);
+          b.lower_addr == 0x40;
+    printf(
+        "    64B@0x1020: [len=%u bc=%u la=0x%02x] [len=%u bc=%u la=0x%02x]\n",
+        a.len_dw, a.byte_count, a.lower_addr, b.len_dw, b.byte_count,
+        b.lower_addr);
     // 3 DW read -> one CplD of exactly 3 DW
     send_mrd(0x1500, 0x64, 3);
     ok &= wait_cpl_info(0x64, c) && c.len_dw == 3 && c.byte_count == 12;
@@ -1099,7 +1112,7 @@ test13:
     uint64_t seq0 = 0;
     send_mrd(0x0038, 0x70);
     ok &= wait_cpld_any(0x70, &seq0);
-    for (int q = 0; q < 16; q++) {
+    for (int q = 0; q < 32; q++) {
       send_mwr(0x1700 + q * 8, 0x1919000000000000ULL | q);
       for (int i = 0; i < 5; i++)
         tick();
@@ -1109,7 +1122,7 @@ test13:
     for (int i = 0; i < 5; i++)
       tick();
     size_t log0 = mwr_log.size();
-    dma_start(0x1A0000000ULL, 0x1700, 128, 0xB); // start + C2H + wb_en
+    dma_start(0x1A0000000ULL, 0x1700, 256, 0xB); // start + C2H + wb_en
     int wb_idx = -1;
     for (int i = 0; i < 300 && wb_idx < 0; i++) {
       tick();
@@ -1128,8 +1141,8 @@ test13:
       else
         data_before++;
     }
-    ok &= data_before == 4; // 128 B = 4 x 32 B MWr
-    for (int q = 0; q < 16; q++)
+    ok &= data_before == 2; // 256 B = 2 x 128 B MWr
+    for (int q = 0; q < 32; q++)
       ok &= host_mem[0x1A0000000ULL + q * 8] == (0x1919000000000000ULL | q);
     uint64_t seq1 = 0, st = 0;
     send_mrd(0x0038, 0x71);
@@ -1219,11 +1232,317 @@ test13:
     }
   }
 
+  {
+    //=========================================================================
+    // Variable-length TLPs, byte-exact DMA (docs/variable-tlp.md)
+    //=========================================================================
+    // Guard bytes around every range must stay untouched; every TLP the DUT
+    // sends is checked (MPS, 4 KB, byte enables, <= 128 B).
+    auto host_put = [](uint64_t a, uint8_t v) {
+      uint64_t &q = host_mem[a & ~7ULL];
+      int sh = (int)(a & 7) * 8;
+      q = (q & ~(0xFFULL << sh)) | ((uint64_t)v << sh);
+    };
+    auto host_get = [](uint64_t a) -> uint8_t {
+      auto it = host_mem.find(a & ~7ULL);
+      return it == host_mem.end() ? 0 : (uint8_t)(it->second >> ((a & 7) * 8));
+    };
+    static uint8_t qtag = 0x90;
+    auto bar_read = [&](uint32_t addr) -> uint64_t {
+      uint8_t tag = qtag++;
+      if (qtag > 0xEF)
+        qtag = 0x90;
+      CplInfo ci;
+      send_mrd(addr, tag);
+      if (!wait_cpl_info(tag, ci, 100))
+        return 0xBAD0BAD0BAD0BAD0ULL;
+      return ((uint64_t)ci.dw[1] << 32) | ci.dw[0];
+    };
+    auto ram_fill = [&](uint32_t lo, uint32_t hi, uint8_t (*f)(uint32_t)) {
+      for (uint32_t q = lo & ~7u; q < hi; q += 8) {
+        uint64_t v = 0;
+        for (int b = 0; b < 8; b++)
+          v |= (uint64_t)f(q + b) << (8 * b);
+        send_mwr(q, v);
+        for (int i = 0; i < 3; i++)
+          tick();
+      }
+    };
+    auto wait_done = [&](int timeout = 20000) -> uint64_t {
+      for (int t = 0; t < timeout; t += 50) {
+        for (int i = 0; i < 50; i++)
+          tick();
+        uint64_t st = bar_read(0x0008);
+        if (st & 2)
+          return st;
+      }
+      return 0;
+    };
+    auto check_tlps = [&](const char *what) {
+      bool ok = tlp_violations.empty();
+      for (size_t i = 0; i < tlp_violations.size() && i < 5; i++)
+        printf("    TLP RULE (%s): %s\n", what, tlp_violations[i].c_str());
+      tlp_violations.clear();
+      return ok;
+    };
+    static uint32_t pat_seed = 0;
+    auto pat = [](uint64_t a) -> uint8_t {
+      return (uint8_t)((a * 131u + (a >> 8) * 7u + pat_seed) & 0xFF);
+    };
+    auto sentinel = [](uint32_t) -> uint8_t { return 0xEE; };
+
+    // One H2C or C2H transfer of len bytes, host byte address h, local byte
+    // address l (same offset in 8 bytes), checked byte by byte with 16 guard
+    // bytes on each side. ctrl_extra: e.g. 0x10 = align64.
+    auto xfer = [&](bool c2h, uint64_t h, uint32_t l, uint32_t len,
+                    uint32_t ctrl_extra, std::string &why) -> bool {
+      pat_seed++;
+      uint32_t g_lo = (l >= 0x1010) ? l - 16 : 0x1000;
+      uint32_t g_hi = (l + len + 16 <= 0x2000) ? l + len + 16 : 0x2000;
+      if (c2h) {
+        // RAM: pattern in range (indexed by host address), sentinel around
+        ram_fill(g_lo, g_hi, sentinel);
+        for (uint32_t q = l & ~7u; q < l + len; q += 8) {
+          uint64_t v = 0;
+          for (int b = 0; b < 8; b++) {
+            uint32_t la = q + b;
+            // outside the range: 0xA5, different from the host guard 0xEE,
+            // so a write of the whole QW (ignored strobes) is detected
+            uint8_t byte = (la >= l && la < l + len) ? pat(h + (la - l)) : 0xA5;
+            v |= (uint64_t)byte << (8 * b);
+          }
+          send_mwr(q, v);
+          for (int i = 0; i < 3; i++)
+            tick();
+        }
+        for (uint64_t a = h - 16; a < h + len + 16; a++)
+          host_put(a, 0xEE);
+      } else {
+        ram_fill(g_lo, g_hi, sentinel);
+        for (uint64_t a = h - 16; a < h + len + 16; a++)
+          host_put(a, (a >= h && a < h + len) ? pat(a) : 0x55);
+      }
+      for (int i = 0; i < 20; i++)
+        tick();
+      dma_start(h, l, len, (c2h ? 0x3 : 0x1) | ctrl_extra);
+      uint64_t st = wait_done();
+      if (!(st & 2)) {
+        why = "timeout";
+        return false;
+      }
+      if (st & 4) {
+        why = "error bit set";
+        return false;
+      }
+      if (c2h) {
+        for (uint64_t a = h - 16; a < h + len + 16; a++) {
+          uint8_t exp = (a >= h && a < h + len) ? pat(a) : 0xEE;
+          if (host_get(a) != exp) {
+            char m[96];
+            snprintf(m, sizeof(m), "host byte 0x%lx = 0x%02x, expected 0x%02x",
+                     (unsigned long)a, host_get(a), exp);
+            why = m;
+            return false;
+          }
+        }
+      } else {
+        for (uint32_t q = g_lo & ~7u; q < g_hi; q += 8) {
+          uint64_t v = bar_read(q);
+          for (int b = 0; b < 8; b++) {
+            uint32_t la = q + b;
+            if (la < g_lo || la >= g_hi)
+              continue;
+            uint8_t got = (uint8_t)(v >> (8 * b));
+            uint8_t exp = (la >= l && la < l + len) ? pat(h + (la - l)) : 0xEE;
+            if (got != exp) {
+              char m[96];
+              snprintf(m, sizeof(m), "RAM byte 0x%x = 0x%02x, expected 0x%02x",
+                       la, got, exp);
+              why = m;
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+
+    // Test 22/23: byte-exact lengths, aligned and unaligned (same offset)
+    for (int dir = 0; dir < 2; dir++) {
+      bool c2h = dir == 1;
+      printf("Test %d: %s byte-exact lengths and offsets\n", 22 + dir,
+             c2h ? "C2H" : "H2C");
+      bool ok = true;
+      int runs = 0;
+      struct {
+        uint32_t len, off;
+      } cases[] = {{1, 0},  {3, 0},   {4, 0},   {8, 0},   {70, 0},
+                   {72, 0}, {128, 0}, {1, 5},   {3, 1},   {13, 3},
+                   {70, 6}, {130, 2}, {255, 7}, {4096, 0}};
+      for (auto &c : cases) {
+        uint64_t h = 0x1B0000000ULL + 0x200 + c.off;
+        uint32_t l = (c.len == 4096) ? 0x1000 : 0x1200 + c.off;
+        size_t mw0 = mwr_log.size(), mr0 = mrd_log.size();
+        std::string why;
+        bool r = xfer(c2h, h, l, c.len, 0, why);
+        // TLP count: ceil(beats / 16) host requests
+        int beats = (int)((c.off + c.len + 7) / 8);
+        int exp_tlps = (beats + 15) / 16;
+        int got_tlps =
+            c2h ? (int)(mwr_log.size() - mw0) : (int)(mrd_log.size() - mr0);
+        if (r && got_tlps != exp_tlps) {
+          r = false;
+          why = "host TLPs " + std::to_string(got_tlps) + ", expected " +
+                std::to_string(exp_tlps);
+        } else if (!r) {
+          why += " (host TLPs " + std::to_string(got_tlps) + ")";
+        }
+        r &= check_tlps(c2h ? "C2H" : "H2C");
+        runs++;
+        if (!r)
+          printf("    len=%u off=%u: %s\n", c.len, c.off, why.c_str());
+        ok &= r;
+      }
+      if (ok) {
+        printf("  [OK] PASS (%d transfers, guards intact, %s)\n", runs,
+               c2h ? "MWr BEs exact" : "RAM strobes exact");
+        pass++;
+      } else {
+        printf("  [X] FAIL\n");
+        fail++;
+      }
+    }
+
+    // Test 24: transfers crossing a 4 KB host boundary are split there
+    printf("Test 24: 4 KB boundary split\n");
+    {
+      bool ok = true;
+      for (int dir = 0; dir < 2; dir++) {
+        bool c2h = dir == 1;
+        uint64_t h = 0x1C0000F00ULL + 3; // 0x100 bytes before the boundary
+        size_t mw0 = mwr_log.size(), mr0 = mrd_log.size();
+        std::string why;
+        bool r = xfer(c2h, h, 0x1403, 600, 0, why);
+        bool split_at_4k = false;
+        if (c2h) {
+          for (size_t i = mw0; i < mwr_log.size(); i++)
+            split_at_4k |=
+                (mwr_log[i].addr + mwr_log[i].len_dw * 4) == 0x1C0001000ULL;
+        } else {
+          for (size_t i = mr0; i < mrd_log.size(); i++)
+            split_at_4k |=
+                (mrd_log[i].addr + mrd_log[i].bytes) == 0x1C0001000ULL;
+        }
+        r &= split_at_4k && check_tlps("4K");
+        if (!r)
+          printf("    %s: %s split_at_4k=%d\n", c2h ? "C2H" : "H2C",
+                 why.c_str(), split_at_4k);
+        ok &= r;
+      }
+      if (ok) {
+        printf("  [OK] PASS (H2C and C2H end a TLP exactly at the boundary)\n");
+        pass++;
+      } else {
+        printf("  [X] FAIL\n");
+        fail++;
+      }
+    }
+
+    // Test 25: different byte offsets -> refused, error + done, no TLPs
+    printf("Test 25: misaligned offsets refused\n");
+    {
+      bool ok = true;
+      const uint64_t WB = 0x1C0002000ULL;
+      send_mwr(0x0030, WB);
+      for (int i = 0; i < 5; i++)
+        tick();
+      host_mem.erase(WB);
+      size_t mw0 = mwr_log.size(), mr0 = mrd_log.size();
+      dma_start(0x1B0000001ULL, 0x1202, 16, 0x9); // H2C + wb_en, 1 vs 2
+      uint64_t st = wait_done();
+      ok &= (st & 2) && (st & 4);
+      size_t data_mwr = 0;
+      for (size_t i = mw0; i < mwr_log.size(); i++)
+        data_mwr += mwr_log[i].addr != WB;
+      ok &= data_mwr == 0 && mrd_log.size() == mr0;
+      ok &= host_mem.count(WB) && (host_mem[WB] & 0x7) == 0x5; // err, H2C, done
+      std::string why;
+      ok &= xfer(false, 0x1B0000000ULL + 0x300, 0x1300, 16, 0, why); // recovers
+      printf("    status=0x%lx record=0x%016lx\n", (unsigned long)st,
+             (unsigned long)(host_mem.count(WB) ? host_mem[WB] : 0));
+      if (ok) {
+        printf("  [OK] PASS\n");
+        pass++;
+      } else {
+        printf("  [X] FAIL (%s)\n", why.c_str());
+        fail++;
+      }
+    }
+
+    // Test 26: host completion splitting variants (RCB multiples, whole)
+    printf("Test 26: H2C with random and whole-request completions\n");
+    {
+      bool ok = true;
+      for (int pol = 1; pol <= 2; pol++) {
+        cpl_policy = pol;
+        for (int rep = 0; rep < 3; rep++) {
+          std::string why;
+          bool r = xfer(false, 0x1B0000000ULL + 0x40 * rep + rep, 0x1100 + rep,
+                        1000 + rep * 17, 0, why);
+          r &= check_tlps("split");
+          if (!r)
+            printf("    policy %d rep %d: %s\n", pol, rep, why.c_str());
+          ok &= r;
+        }
+      }
+      cpl_policy = 0;
+      if (ok) {
+        printf("  [OK] PASS\n");
+        pass++;
+      } else {
+        printf("  [X] FAIL\n");
+        fail++;
+      }
+    }
+
+    // Test 27: align64 - first TLP ends on a 64 B boundary
+    printf("Test 27: align64 chunking\n");
+    {
+      bool ok = true;
+      size_t mw0 = mwr_log.size();
+      std::string why;
+      ok &= xfer(true, 0x1B0000020ULL, 0x1220, 256, 0x10, why);
+      std::vector<int> lens;
+      for (size_t i = mw0; i < mwr_log.size(); i++)
+        lens.push_back(mwr_log[i].len_dw * 4);
+      ok &=
+          lens.size() == 3 && lens[0] == 32 && lens[1] == 128 && lens[2] == 96;
+      ok &= mwr_log.size() > mw0 + 1 && (mwr_log[mw0 + 1].addr & 63) == 0;
+      size_t mw1 = mwr_log.size();
+      ok &= xfer(true, 0x1B0000020ULL, 0x1220, 256, 0, why); // without align64
+      ok &= (mwr_log.size() - mw1) == 2;
+      ok &= check_tlps("align64");
+      printf("    align64 MWr sizes:");
+      for (int x : lens)
+        printf(" %d", x);
+      printf(" B; without: %zu MWr\n", mwr_log.size() - mw1);
+      if (ok) {
+        printf("  [OK] PASS\n");
+        pass++;
+      } else {
+        printf("  [X] FAIL (%s)\n", why.c_str());
+        fail++;
+      }
+    }
+  }
+
 done:
   printf("\n=== Results: %d passed, %d failed ===\n", pass, fail);
 
-  trace->close();
-  delete trace;
+  if (trace) {
+    trace->close();
+    delete trace;
+  }
   delete dut;
   return fail > 0 ? 1 : 0;
 }

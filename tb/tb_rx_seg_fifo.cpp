@@ -1,12 +1,17 @@
 //-----------------------------------------------------------------------------
 // tb_rx_seg_fifo.cpp - Unit test for rx_seg_fifo
 //
-// Acts as a worst-case R-Tile RX source with readyLatency = RL: a TLP may be
-// presented at cycle k only if rx_ready was high at cycle k-RL, and up to 4
-// TLPs (one per segment) can be presented per cycle. The consumer (core) is
-// randomly not ready. Every TLP carries a sequence number; the test checks
-// that all TLPs come out exactly once, in order, with payload intact, and that
-// the FIFO never overflows.
+// Acts as a worst-case R-Tile RX source with readyLatency = RL: a segment may
+// be presented at cycle k only if rx_ready was high at cycle k-RL, and up to 4
+// segments can be presented per cycle. The consumer (core) is randomly not
+// ready. Every TLP carries a sequence number and every segment its index in
+// the TLP; the test checks that all segments come out exactly once, in order,
+// with header, payload and sop/eop/hvalid/dvalid intact, and that the FIFO
+// never overflows.
+//
+// Modes 0/1 send single-segment TLPs (header + <= 32 B). Mode 2 sends TLPs of
+// 1..4 segments (header segment plus data-only continuation segments, up to
+// 128 B), which may start on any segment and continue into the next cycle.
 //-----------------------------------------------------------------------------
 #include "Vrx_seg_fifo.h"
 #include <cstdint>
@@ -26,34 +31,79 @@ static uint32_t rnd() {
   return (seed >> 16) & 0x7FFF;
 }
 
-// Segment i of a packed [3:0][W] port lives at word offset i*(W/32)
-static void set_seg(int seg, uint32_t seq, bool valid) {
-  for (int w = 0; w < 4; w++)
-    dut->in_hdr[seg * 4 + w] = valid ? (seq ^ (0x11111111u * w)) : 0;
-  for (int w = 0; w < 8; w++)
-    dut->in_data[seg * 8 + w] = valid ? (seq * 7u + w) : 0;
-  uint8_t m = 1u << seg;
-  dut->in_hvalid = valid ? (dut->in_hvalid | m) : (dut->in_hvalid & ~m);
-  dut->in_sop = valid ? (dut->in_sop | m) : (dut->in_sop & ~m);
-  dut->in_eop = valid ? (dut->in_eop | m) : (dut->in_eop & ~m);
-  dut->in_dvalid = (seq & 1) && valid ? (dut->in_dvalid | m) : (dut->in_dvalid & ~m);
-}
-
-struct Result {
-  uint64_t sent = 0, got = 0, errors = 0, max_burst_cycles = 0;
+// One segment of a TLP
+struct Seg {
+  uint32_t seq; // TLP sequence number
+  int k;        // segment index in the TLP
+  int n;        // segments in the TLP
+  bool dvalid;  // header segment of a 1-segment TLP may have no data
 };
 
-// mode: 0 = random traffic, 1 = max-rate bursts with slow consumer
+static uint32_t data_word(const Seg &s, int w) {
+  return s.seq * 7u + w + 0x100u * s.k;
+}
+static uint32_t hdr_word(const Seg &s, int w) {
+  return s.seq ^ (0x11111111u * w);
+}
+
+// Segment i of a packed [3:0][W] port lives at word offset i*(W/32)
+static void set_seg(int i, const Seg *s) {
+  for (int w = 0; w < 4; w++)
+    dut->in_hdr[i * 4 + w] = (s && s->k == 0) ? hdr_word(*s, w) : 0;
+  for (int w = 0; w < 8; w++)
+    dut->in_data[i * 8 + w] = s ? data_word(*s, w) : 0;
+  uint8_t m = 1u << i;
+  auto put = [&](uint8_t &sig, bool v) { sig = v ? (sig | m) : (sig & ~m); };
+  put(dut->in_hvalid, s && s->k == 0);
+  put(dut->in_sop, s && s->k == 0);
+  put(dut->in_eop, s && s->k == s->n - 1);
+  put(dut->in_dvalid, s && s->dvalid);
+}
+
+// Generates the segment stream: TLP after TLP, segment after segment
+struct Gen {
+  int mode;
+  Seg cur{};
+  uint32_t next_seq = 1;
+  void start() {
+    int n = (mode == 2) ? 1 + (int)(rnd() % 4) : 1;
+    uint32_t seq = next_seq++;
+    // Multi-segment TLPs always carry data; 1-segment ones alternate
+    cur = {seq, 0, n, n > 1 || (seq & 1)};
+  }
+  Seg take() {
+    Seg s = cur;
+    if (++cur.k == cur.n)
+      start();
+    return s;
+  }
+};
+
+struct Result {
+  uint64_t sent = 0, got = 0, tlps = 0, errors = 0;
+};
+
+// mode: 0 = random traffic, 1 = max-rate bursts with slow consumer,
+//       2 = random multi-segment TLPs
 static Result run(int mode, uint64_t cycles, int ready_pct) {
   Result r;
-  uint32_t next_seq = 1, expect_seq = 1;
+  Gen gen{mode};
+  gen.start();
+  // Segments sent but not yet received, in order (FIFO holds far fewer)
+  static Seg log[1 << 16];
+  uint64_t log_wr = 0, log_rd = 0;
+
   dut->rst_n = 0;
   dut->in_hvalid = dut->in_sop = dut->in_eop = dut->in_dvalid = 0;
   dut->out_ready = 0;
   for (int i = 0; i < HIST; i++)
     ready_hist[i] = false;
   for (int i = 0; i < 5; i++) {
-    dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); cycle++;
+    dut->clk = 0;
+    dut->eval();
+    dut->clk = 1;
+    dut->eval();
+    cycle++;
   }
   dut->rst_n = 1;
 
@@ -63,39 +113,55 @@ static Result run(int mode, uint64_t cycles, int ready_pct) {
     bool allowed = ready_hist[(cycle + HIST - RL) % HIST];
     int n = 0;
     if (allowed && cycle < end) {
-      if (mode == 0)
-        n = rnd() % 5;                      // 0..4 TLPs
+      if (mode == 1)
+        n = ((cycle / 200) % 2) ? 4 : 0; // 100-cycle bursts at max rate
       else
-        n = ((cycle / 200) % 2) ? 4 : 0;    // 100-cycle bursts at max rate
+        n = rnd() % 5; // 0..4 segments
     }
-    for (int s = 0; s < 4; s++)
-      set_seg(s, next_seq + s, s < n);
-    next_seq += n;
+    for (int i = 0; i < 4; i++) {
+      if (i < n) {
+        Seg s = gen.take();
+        log[log_wr++ % (1 << 16)] = s;
+        set_seg(i, &s);
+      } else {
+        set_seg(i, nullptr);
+      }
+    }
     r.sent += n;
     dut->out_ready = (int)(rnd() % 100) < ready_pct;
 
     // ---- clock ----
-    dut->clk = 0; dut->eval();
+    dut->clk = 0;
+    dut->eval();
     // Check what the core takes at this edge (combinational outputs)
-    if (dut->out_hvalid) {
-      uint32_t h0 = dut->out_hdr[0];
-      bool ok = (h0 == expect_seq) && dut->out_sop && dut->out_eop &&
-                (dut->out_data[0] == expect_seq * 7u) &&
-                (dut->out_data[7] == expect_seq * 7u + 7) &&
-                (dut->out_hdr[3] == (expect_seq ^ 0x33333333u)) &&
-                (dut->out_dvalid == (expect_seq & 1));
+    if (dut->out_hvalid || dut->out_dvalid) {
+      bool ok = log_rd < log_wr;
+      Seg e = ok ? log[log_rd++ % (1 << 16)] : Seg{};
+      bool first = e.k == 0;
+      ok = ok && (bool)dut->out_hvalid == first &&
+           (bool)dut->out_sop == first &&
+           (bool)dut->out_eop == (e.k == e.n - 1) &&
+           (bool)dut->out_dvalid == e.dvalid &&
+           dut->out_data[0] == data_word(e, 0) &&
+           dut->out_data[7] == data_word(e, 7);
+      if (ok && first)
+        ok = dut->out_hdr[0] == hdr_word(e, 0) &&
+             dut->out_hdr[3] == hdr_word(e, 3);
       if (!ok) {
         if (r.errors < 5)
-          printf("    ERROR cycle %lu: got seq 0x%x expected 0x%x\n", cycle, h0,
-                 expect_seq);
+          printf("    ERROR cycle %lu: got hdr0 0x%x data0 0x%x hv%d sop%d "
+                 "eop%d dv%d,"
+                 " expected seq 0x%x seg %d/%d\n",
+                 cycle, dut->out_hdr[0], dut->out_data[0], dut->out_hvalid,
+                 dut->out_sop, dut->out_eop, dut->out_dvalid, e.seq, e.k, e.n);
         r.errors++;
-        expect_seq = h0 + 1;
-      } else {
-        expect_seq++;
       }
+      if (dut->out_eop)
+        r.tlps++;
       r.got++;
     }
-    dut->clk = 1; dut->eval();
+    dut->clk = 1;
+    dut->eval();
     cycle++;
     ready_hist[cycle % HIST] = dut->rx_ready;
     if (dut->overflow) {
@@ -107,7 +173,7 @@ static Result run(int mode, uint64_t cycles, int ready_pct) {
       break;
   }
   if (r.got != r.sent) {
-    printf("    ERROR: sent %lu, received %lu\n", r.sent, r.got);
+    printf("    ERROR: sent %lu segments, received %lu\n", r.sent, r.got);
     r.errors++;
   }
   return r;
@@ -127,11 +193,14 @@ int main(int argc, char **argv) {
       {"random 0-4 TLP/cycle, consumer 20% ready", 0, 200000, 20},
       {"max-rate 4 TLP/cycle bursts, consumer 10% ready", 1, 200000, 10},
       {"max-rate 4 TLP/cycle bursts, consumer 0.5% ready", 1, 100000, 1},
+      {"multi-segment TLPs (1-4 segs), consumer 90% ready", 2, 200000, 90},
+      {"multi-segment TLPs (1-4 segs), consumer 20% ready", 2, 200000, 20},
   };
   for (auto &t : tests) {
     printf("Test: %s\n", t.name);
     Result r = run(t.mode, t.cycles, t.ready_pct);
-    printf("    sent=%lu received=%lu errors=%lu  %s\n", r.sent, r.got, r.errors,
+    printf("    segments sent=%lu received=%lu tlps=%lu errors=%lu  %s\n",
+           r.sent, r.got, r.tlps, r.errors,
            r.errors ? "[X] FAIL" : "[OK] PASS");
     (r.errors ? fail : pass)++;
   }

@@ -7,7 +7,12 @@
 // accept everything it is given.
 //
 // This FIFO accepts every valid segment, every cycle, in segment order, and
-// hands TLPs to the core one at a time, only when the core is ready.
+// hands the segments to the core one per cycle, in order, only when the core
+// is ready. A segment is valid when it carries a header (hvalid) or data
+// (dvalid): a TLP that spans several segments (or continues into the next
+// cycle) comes out as several consecutive beats, the first with
+// hvalid/sop, data-only continuation beats with hvalid = 0, the last with
+// eop (UG-20316 4.3.1.3.1: process segments in index order, st0..st3, st0).
 //
 //   in segs ─► [stage0 regs] ─► [pack into 4 lanes] ─► lane FIFOs (M20K)
 //                                                         │ read in order
@@ -16,9 +21,9 @@
 // rx_ready is driven from occupancy, reserving room for the full readyLatency
 // window at 4 TLPs/cycle plus pipeline margin.
 //
-// Single-cycle TLPs only (each segment carries a complete TLP: header +
-// <= 32 bytes payload). This holds for all traffic this design produces /
-// accepts (BAR MWr/MRd of <= 8 bytes, CplD of <= 32 bytes).
+// Assumption (matches the UG examples): the data on a segment belongs to the
+// TLP whose header is on that segment if hvalid is set, else to the TLP in
+// progress. Occupancy and ready count segments, as before.
 //-----------------------------------------------------------------------------
 module rx_seg_fifo #(
     parameter int RL         = 27,  // R-Tile RX readyLatency
@@ -38,8 +43,8 @@ module rx_seg_fifo #(
     input  logic [3:0][  2:0] in_bar,
     output logic              rx_ready,   // to R-Tile rx_st_ready
 
-    // To core (single segment)
-    input  logic         out_ready,   // core can take a TLP this cycle
+    // To core (one segment beat per cycle)
+    input  logic         out_ready,   // core can take a beat this cycle
     output logic         out_hvalid,
     output logic [127:0] out_hdr,
     output logic [255:0] out_data,
@@ -51,7 +56,8 @@ module rx_seg_fifo #(
     output logic overflow  // sticky, should never be set
 );
 
-  localparam int EW = 128 + 256 + 1 + 1 + 1 + 3;  // entry width
+  // {hvalid, bar, dvalid, eop, sop, data, hdr}
+  localparam int EW = 128 + 256 + 1 + 1 + 1 + 3 + 1;  // entry width
   localparam int AW = $clog2(LANE_DEPTH);
   localparam int TOTAL = 4 * LANE_DEPTH;
   localparam int RESERVE = 4 * (RL + MARGIN);
@@ -74,12 +80,12 @@ module rx_seg_fifo #(
 
   always_ff @(posedge clk) begin
     for (int i = 0; i < 4; i++)
-    e0[i] <= {in_bar[i], in_dvalid[i], in_eop[i], in_sop[i], in_data[i], in_hdr[i]};
+    e0[i] <= {in_hvalid[i], in_bar[i], in_dvalid[i], in_eop[i], in_sop[i], in_data[i], in_hdr[i]};
   end
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) v0 <= '0;
-    else v0 <= in_hvalid;
+    else v0 <= in_hvalid | in_dvalid;
   end
 
   //===========================================================================
@@ -205,10 +211,10 @@ module rx_seg_fifo #(
   //===========================================================================
   // To core
   //===========================================================================
-  assign out_hvalid = pop;
+  assign out_hvalid = out_d[390] && pop;
   assign out_hdr = out_d[127:0];
   assign out_data = out_d[383:128];
-  assign out_sop = out_d[384] && pop;
+  assign out_sop = out_d[384] && out_d[390] && pop;
   assign out_eop = out_d[385] && pop;
   assign out_dvalid = out_d[386] && pop;
   assign out_bar = out_d[389:387];

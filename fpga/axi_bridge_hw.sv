@@ -3,7 +3,8 @@
 //
 // Adapts R-Tile 4-segment Avalon-ST interface to our single-segment design.
 // RX: rx_seg_fifo accepts all 4 segments (readyLatency 27) and feeds the
-// core one TLP at a time. TX: segment 0 only.
+// core one segment beat at a time (multi-segment TLPs as consecutive beats).
+// TX: one TLP of up to 128 B per cycle across segments 0..3 (tx_rl_adapter).
 //-----------------------------------------------------------------------------
 `timescale 1ps/1ps
 `default_nettype none
@@ -172,14 +173,17 @@ module axi_bridge_hw (
     );
 
     //=========================================================================
-    // TX: Only use segment 0, tie off 1-3. The core's valid/ready handshake
-    // goes through tx_rl_adapter so beats obey the R-Tile readyLatency of 3.
+    // TX: one TLP per cycle on segments 0..3, starting on st0 (header, SOP and
+    // hvalid on st0 only; data and EOP on the segments the length needs).
+    // The core's valid/ready handshake goes through tx_rl_adapter so beats
+    // obey the R-Tile readyLatency of 3.
     //=========================================================================
     logic [127:0] tx_hdr;
-    logic [255:0] tx_data;
-    logic         tx_sop, tx_eop, tx_hvalid, tx_dvalid;
+    logic         tx_sop, tx_hvalid;
+    logic [3:0]   tx_dvalid, tx_eop;
+    logic [3:0][255:0] tx_data;
     logic [127:0] core_tx_hdr;
-    logic [255:0] core_tx_data;
+    logic [1023:0] core_tx_data;
     logic         core_tx_sop, core_tx_eop, core_tx_hvalid, core_tx_dvalid;
     logic         core_tx_ready;
 
@@ -197,38 +201,50 @@ module axi_bridge_hw (
         .core_ready  (core_tx_ready),
         .tx_ready    (tx_st_ready_i),
         .tx_hvalid   (tx_hvalid),
-        .tx_dvalid   (tx_dvalid),
         .tx_sop      (tx_sop),
-        .tx_eop      (tx_eop),
         .tx_hdr      (tx_hdr),
+        .tx_dvalid  (tx_dvalid),
+        .tx_eop     (tx_eop),
         .tx_data     (tx_data)
     );
 
-    // Segment 0 - active
+    // Segment 0 - header, SOP and first data segment
     assign tx_st0_header_o  = tx_hdr;
-    assign tx_st0_payload_o = tx_data;
+    assign tx_st0_payload_o = tx_data[0];
     assign tx_st0_sop_o     = tx_sop;
-    assign tx_st0_eop_o     = tx_eop;
+    assign tx_st0_eop_o     = tx_eop[0];
     assign tx_st0_hvalid_o  = tx_hvalid;
-    assign tx_st0_dvalid_o  = tx_dvalid;
+    assign tx_st0_dvalid_o  = tx_dvalid[0];
     assign tx_st0_pvalid_o  = 1'b0;
     assign tx_st0_prefix_o  = '0;
 
-    // Segments 1-3 - unused
-    assign tx_st1_header_o  = '0;  assign tx_st1_payload_o = '0;
-    assign tx_st1_sop_o     = '0;  assign tx_st1_eop_o     = '0;
-    assign tx_st1_hvalid_o  = '0;  assign tx_st1_dvalid_o  = '0;
-    assign tx_st1_pvalid_o  = '0;  assign tx_st1_prefix_o  = '0;
+    // Segments 1-3 - data continuation of the TLP that started on st0
+    assign tx_st1_header_o  = '0;
+    assign tx_st1_payload_o = tx_data[1];
+    assign tx_st1_sop_o     = '0;
+    assign tx_st1_eop_o     = tx_eop[1];
+    assign tx_st1_hvalid_o  = '0;
+    assign tx_st1_dvalid_o  = tx_dvalid[1];
+    assign tx_st1_pvalid_o  = '0;
+    assign tx_st1_prefix_o  = '0;
 
-    assign tx_st2_header_o  = '0;  assign tx_st2_payload_o = '0;
-    assign tx_st2_sop_o     = '0;  assign tx_st2_eop_o     = '0;
-    assign tx_st2_hvalid_o  = '0;  assign tx_st2_dvalid_o  = '0;
-    assign tx_st2_pvalid_o  = '0;  assign tx_st2_prefix_o  = '0;
+    assign tx_st2_header_o  = '0;
+    assign tx_st2_payload_o = tx_data[2];
+    assign tx_st2_sop_o     = '0;
+    assign tx_st2_eop_o     = tx_eop[2];
+    assign tx_st2_hvalid_o  = '0;
+    assign tx_st2_dvalid_o  = tx_dvalid[2];
+    assign tx_st2_pvalid_o  = '0;
+    assign tx_st2_prefix_o  = '0;
 
-    assign tx_st3_header_o  = '0;  assign tx_st3_payload_o = '0;
-    assign tx_st3_sop_o     = '0;  assign tx_st3_eop_o     = '0;
-    assign tx_st3_hvalid_o  = '0;  assign tx_st3_dvalid_o  = '0;
-    assign tx_st3_pvalid_o  = '0;  assign tx_st3_prefix_o  = '0;
+    assign tx_st3_header_o  = '0;
+    assign tx_st3_payload_o = tx_data[3];
+    assign tx_st3_sop_o     = '0;
+    assign tx_st3_eop_o     = tx_eop[3];
+    assign tx_st3_hvalid_o  = '0;
+    assign tx_st3_dvalid_o  = tx_dvalid[3];
+    assign tx_st3_pvalid_o  = '0;
+    assign tx_st3_prefix_o  = '0;
 
     //=========================================================================
     // Core: PCIe-to-AXI bridge with RAM and DMA
